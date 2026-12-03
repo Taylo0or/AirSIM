@@ -27,6 +27,7 @@ import {
   writeRelayState,
 } from "./status-store.mjs";
 export { AgentStatusRegistry } from "./status-store.mjs";
+import { handleBarkPush, handlePushKeys } from "./push-keys.mjs";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_APNS_PAYLOAD_BYTES = 4096;
@@ -67,6 +68,10 @@ export async function handleRequest(request, env) {
     return jsonResponse(500,{error:"relay internal error"});
   }
 }
+
+// Fork: helpers handed to push-keys.mjs so it does not need these internals exported.
+const pushKeyDeps = { authenticate: (value, env) => authenticate(value, env), sendAPNs: (...args) => sendAPNs(...args),
+  readJSON: (request) => readJSON(request), jsonResponse: (status, value) => jsonResponse(status, value) };
 
 function routingV2(request) { return new URL(request.url).pathname.startsWith("/v2/"); }
 function agentHeaders(request, value) {
@@ -156,6 +161,10 @@ async function routeRequest(request, env) {
   if (request.method === "GET" && commandConnect) {
     return connectDeviceCommands(request, env, decodeURIComponent(commandConnect[1]));
   }
+  // Fork: Bark-compatible pushes (GET or POST), see push-keys.mjs.
+  if (url.pathname === "/bark" || url.pathname.startsWith("/bark/")) {
+    return handleBarkPush(request, env, url, pushKeyDeps);
+  }
   if (request.method !== "POST") {
     return jsonResponse(405, { error: "method not allowed" });
   }
@@ -199,6 +208,10 @@ async function routeRequest(request, env) {
     const callAction = url.pathname.match(/^\/v1\/calls\/([0-9a-f-]+)\/actions$/i);
     if (callAction) {
       return await enqueueCallAction(request, env, callAction[1]);
+    }
+    const pushKeys = url.pathname.match(/^\/v1\/push-keys\/(list|create|update|delete|history|clear-history)$/);
+    if (pushKeys) {
+      return await handlePushKeys(request, env, pushKeys[1], pushKeyDeps);
     }
     return jsonResponse(404, { error: "not found" });
   } catch (error) {

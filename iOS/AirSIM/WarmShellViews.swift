@@ -494,6 +494,8 @@ struct WarmActions {
     let pickLine: (WarmLineContext) -> Void
     let compose: (String?) -> Void
     let message: (String) -> Void
+    /// 推送（Bark 兼容地址和推送记录）, a sheet over the shell.
+    var openPush: () -> Void = {}
 }
 
 struct WarmShellView: View {
@@ -512,6 +514,7 @@ struct WarmShellView: View {
     @State private var lineContext: WarmLineContext?
     @State private var callsPath: [String] = []
     @State private var tabBarHeight: CGFloat = 50
+    @State private var showingPush = false
 
     private var tab: WarmTab {
         switch phoneTab {
@@ -547,7 +550,8 @@ struct WarmShellView: View {
             openSettings: { settingsRoute = WarmSettingsRoute(path: $0) },
             pickLine: { lineContext = $0 },
             compose: { recipient in pendingSMSRecipient = recipient ?? ""; phoneTab = .messages },
-            message: onMessage)
+            message: onMessage,
+            openPush: { showingPush = true })
     }
 
     private var tabBar: some View {
@@ -613,6 +617,17 @@ struct WarmShellView: View {
             })
             .environmentObject(model)
         }
+        .sheet(isPresented: $showingPush) {
+            PushInboxView().environmentObject(PushInbox.shared)
+        }
+        // Tapping a push without a link opens the push history.
+        .onReceive(NotificationCenter.default.publisher(for: .airsimOpenPushInbox)) { _ in
+            guard PushInboxPresentationRequest.consume() else { return }
+            settingsRoute = nil
+            lineContext = nil
+            showingPush = true
+        }
+        .onAppear { if PushInboxPresentationRequest.consume() { showingPush = true } }
     }
 }
 
@@ -1974,6 +1989,7 @@ private struct WarmConversationRow: View {
 struct WarmAccountView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var inbox = PushInbox.shared
     let actions: WarmActions
 
     var body: some View {
@@ -1990,6 +2006,8 @@ struct WarmAccountView: View {
                     row("连接与设备", agents.isEmpty ? "未添加" : "\(online)/\(agents.count) 在线") { actions.openSettings([.connections]) }
                     divider
                     row("来电与短信", nil) { actions.openSettings([.calls]) }
+                    divider
+                    row("推送", inbox.keys.isEmpty ? (inbox.loaded ? "未建地址" : nil) : "\(inbox.keys.count) 个地址") { actions.openPush() }
                     divider
                     row("外观与偏好", settings.theme.title) { actions.openSettings([.preferences]) }
                 }
@@ -2012,6 +2030,7 @@ struct WarmAccountView: View {
         }
         .background(Warm.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .task { if !inbox.loaded { await inbox.refresh() } }
     }
 
     private var divider: some View { WarmHairline().padding(.leading, 16) }

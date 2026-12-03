@@ -570,6 +570,51 @@ final class SMSNavigationUITests: XCTestCase {
         keep(app, "messages-all-read")
     }
 
+    /// 我的 › 推送: several Bark-compatible addresses created at once, each with its note;
+    /// an address opens its detail (address, test push) and is removed with a left swipe.
+    @MainActor func testPushAddressesCreateSeveralAndDelete() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchFixture(["AIRSIM_UI_WARM": "1", "AIRSIM_UI_LINES": "1", "AIRSIM_UI_PUSH": "1"])
+        defer { app.terminate() }
+        XCTAssertTrue(app.shell("我的").waitForExistence(timeout: 10))
+        app.shell("我的").tap()
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "推送")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        keep(app, "push-account-row")
+        row.tap()
+        XCTAssertTrue(app.navigationBars["推送"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Beacon 告警"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["【严重】k8s-w1 NotReady"].exists)
+        keep(app, "push-inbox")
+
+        app.buttons["新建地址"].tap()
+        let editor = app.textViews["push.labels"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeText("家里路由器\n记账提醒")
+        XCTAssertTrue(app.navigationBars["新建 2 个地址"].waitForExistence(timeout: 3))
+        keep(app, "push-create")
+        app.navigationBars.buttons["创建"].tap()
+        XCTAssertTrue(app.staticTexts["家里路由器"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["记账提醒"].exists)
+
+        // The note shows on the address row and on its pushes; the address row comes first.
+        app.staticTexts["Beacon 告警"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["https://airsim.example/bark/FixtureBeaconKey0000001"].waitForExistence(timeout: 5))
+        keep(app, "push-key-detail")
+        app.buttons["发送测试推送"].tap()
+        XCTAssertTrue(app.buttons["已发送，看看通知"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let routerRow = app.staticTexts["家里路由器"]
+        routerRow.swipeLeft()
+        app.buttons["删除"].tap()
+        XCTAssertTrue(routerRow.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["记账提醒"].exists)
+        XCTAssertTrue(app.staticTexts["测试推送"].waitForExistence(timeout: 5), "the test push lands in the history")
+        keep(app, "push-after-delete")
+    }
+
     /// The shell's four tabs and the calls segments (首页 / 通话 / 短信 / 我的).
     @MainActor func testShellTabsAndCallSegments() throws {
         continueAfterFailure = false

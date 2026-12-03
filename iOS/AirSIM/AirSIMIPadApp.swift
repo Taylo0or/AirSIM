@@ -33,6 +33,8 @@ struct AirSIMIPadApp: App {
                 _ = Self.productionModel
             }
         }
+        // The alarm for severe pushes (sound "alarm") lives in Library/Sounds; written once.
+        DispatchQueue.global(qos: .utility).async { PushAlarmSound.installIfNeeded() }
     }
 
     var body: some Scene {

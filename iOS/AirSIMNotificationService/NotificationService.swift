@@ -33,6 +33,20 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             return
         }
+        if content.userInfo["event"] as? String == "push" {
+            // Bark-compatible push (fork): attach the image or icon the sender gave, if it loads in time.
+            let push = content.userInfo["push"] as? [String: Any]
+            guard let text = push?["image"] as? String, let url = URL(string: text),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+                contentHandler(content)
+                return
+            }
+            PushImageAttachment.load(url) { attachment in
+                if let attachment { content.attachments = [attachment] }
+                contentHandler(content)
+            }
+            return
+        }
         let outcome = E2ESMSPush.open(request.content.userInfo, store: KeychainE2EKeyStore.shared)
         if let notification = E2ESMSPush.notification(for: outcome) {
             content.title = notification.title
@@ -41,5 +55,26 @@ final class NotificationService: UNNotificationServiceExtension {
             if let thread = notification.threadIdentifier { content.threadIdentifier = thread }
         }
         contentHandler(content)
+    }
+}
+
+/// Downloads a push image (≤ 5 MB, 8 s) into a temp file the system can attach.
+enum PushImageAttachment {
+    static func load(_ url: URL, completion: @escaping (UNNotificationAttachment?) -> Void) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        URLSession.shared.downloadTask(with: request) { location, response, _ in
+            guard let location, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  http.expectedContentLength <= 5_000_000,
+                  let type = http.mimeType, type.hasPrefix("image/") else { completion(nil); return }
+            let ext = ["image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/heic": "heic"][type] ?? "png"
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                try FileManager.default.moveItem(at: location, to: file)
+                completion(try UNNotificationAttachment(identifier: "push-image", url: file))
+            } catch {
+                completion(nil)
+            }
+        }.resume()
     }
 }

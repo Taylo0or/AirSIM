@@ -167,4 +167,55 @@ private struct NavigationContactFetcher: ContactFetching {
         return all
     }
 }
+
+/// AIRSIM_UI_PUSH: push addresses and history kept in memory, nothing reaches a relay.
+final class FixturePushKeyService: PushKeyService {
+    private let now = Date()
+    private lazy var keys: [[String: Any]] = [
+        ["key": "FixtureBeaconKey0000001", "label": "Beacon 告警", "created_at": iso(-86_400 * 9), "count": 12, "last_used_at": iso(-1_500)],
+        ["key": "FixtureKiteKey000000002", "label": "kite 交易", "created_at": iso(-86_400 * 3), "count": 3, "last_used_at": iso(-90_000)],
+        ["key": "FixtureNASKey0000000003", "label": "家里 NAS", "created_at": iso(-3_600), "count": 0],
+    ]
+    private lazy var items: [[String: Any]] = [
+        ["id": "p2", "label": "Beacon 告警", "received_at": iso(-1_200), "title": "【恢复】k8s-w1 NotReady", "body": "节点已恢复。",
+         "group": "Beacon", "level": "passive"],
+        ["id": "p1", "label": "Beacon 告警", "received_at": iso(-1_500), "title": "【严重】k8s-w1 NotReady",
+         "body": "节点失联 5 分钟，Pod 正在迁移。", "group": "Beacon", "level": "critical", "url": "https://beacon.example/alerts/42"],
+        ["id": "p3", "label": "kite 交易", "received_at": iso(-90_000), "title": "成交", "body": "BTC/USDT 买入 0.01（dry-run）", "group": "kite"],
+    ]
+
+    private func iso(_ offset: TimeInterval) -> String { ISO8601DateFormatter().string(from: now.addingTimeInterval(offset)) }
+    private func reply(_ value: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: value) }
+
+    func send(_ action: String, _ body: [String: Any]) async throws -> Data {
+        switch action {
+        case "create":
+            for label in body["labels"] as? [String] ?? [] {
+                keys.append(["key": "Fixture\(UUID().uuidString.prefix(15))", "label": label, "created_at": iso(0), "count": 0])
+            }
+        case "update":
+            if let index = keys.firstIndex(where: { $0["key"] as? String == body["key"] as? String }) {
+                keys[index]["label"] = body["label"]
+            }
+        case "delete":
+            keys.removeAll { $0["key"] as? String == body["key"] as? String }
+        case "history":
+            return try reply(["items": items])
+        case "clear-history":
+            items = []
+            return try reply(["items": items])
+        default:
+            break
+        }
+        return try reply(["keys": keys])
+    }
+
+    func address(for key: String) -> String? { "https://airsim.example/bark/\(key)" }
+
+    func push(to key: String, _ body: [String: Any]) async throws {
+        let label = keys.first { $0["key"] as? String == key }?["label"] as? String ?? "推送"
+        items.insert(["id": UUID().uuidString, "label": label, "received_at": iso(0),
+                      "title": body["title"] ?? "", "body": body["body"] ?? ""], at: 0)
+    }
+}
 #endif

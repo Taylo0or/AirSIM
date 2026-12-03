@@ -17,6 +17,7 @@
 | Android | 远端静默模式来电不亮屏（不再发全屏 intent / turnScreenOn）；通话期间的应用唤醒由 root/Shizuku 助手熄回（需 `dumpsys power` 有 `mLastWakeReason`，K40 的 Android 13 没有，按设计不动作）。移植自 2020cqyd 的 PR `codex/300-network-call-sms-followup` |
 | iOS | 短信会话行带头像（联系人照片 › 服务号图标 › 姓名首字 › 人形）。服务号图标与号码表自 v0.9.8.26 起用上游的 `SMSCarrierBrand` / `SMSServiceAssets`（来源见 `docs/SMSCarrierIcons.md`），本仓库只加了中文品牌名给 VoiceOver |
 | iOS | 网络诊断页（我的 › 网络诊断）：本机网络 / VPN、Relay 往返延迟、各线路 Relay 心跳、局域网直连、通知权限、最近来电 / 短信推送及短信到达耗时，一键重连并同步短信（参考同一 PR，基于本仓库已有接口重写） |
+| Relay + iOS | 推送（替代 Bark App，2026-12-03，Relay 镜像 0.1.11）。Relay 的 `push-keys.mjs` 提供 Bark 兼容地址 `/bark/<key>`，写法同 Bark：POST JSON 或表单、GET 路径、`/bark/push` 带 `device_key`，返回 `{"code":200}`。一台 iPhone 可以一次建多个地址，每个带用途备注，可单独改名、删除，单个地址每分钟最多 60 条。`/v1/push-keys/*` 管理地址，用设备密钥鉴权；最近 200 条记录存在 Relay。iOS 在 我的 › 推送 管理地址、发测试推送、看记录；点带链接的通知会打开链接。`level=critical` 没有苹果的重要警告权限，降为时效性通知，配 App 生成的 `alarm.caf` 铃声。时效性通知权限要先在 Xcode 图形界面里加上 Time Sensitive Notifications 能力，签名才会通过 |
 
 ## 上游同步记录
 

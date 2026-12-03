@@ -263,6 +263,11 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         if info["event"] as? String == "missed_call" {
             completionHandler([.banner, .list]); return
         }
+        if info["event"] as? String == "push" {
+            // Bark-compatible push (fork): show it like any notification and refresh the history.
+            NotificationCenter.default.post(name: .airsimPushReceived, object: nil)
+            completionHandler([.banner, .list, .sound]); return
+        }
         if notification.request.content.userInfo["event"] as? String == "other_android_incoming" {
             completionHandler([.banner, .list]); return
         }
@@ -284,6 +289,19 @@ final class AirSIMNotificationDelegate: NSObject, UIApplicationDelegate, @precon
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let actionIdentifier = response.actionIdentifier
+        if response.notification.request.content.userInfo["event"] as? String == "push" {
+            // Like Bark: a push with a link opens it; otherwise show the push history.
+            let push = response.notification.request.content.userInfo["push"] as? [String: Any]
+            if let text = push?["url"] as? String, let url = URL(string: text),
+               ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                Task { @MainActor in UIApplication.shared.open(url) }
+            } else {
+                PushInboxPresentationRequest.markPending()
+                NotificationCenter.default.post(name: .airsimOpenPushInbox, object: nil)
+            }
+            NotificationCenter.default.post(name: .airsimPushReceived, object: nil)
+            completionHandler(); return
+        }
         if response.notification.request.content.userInfo["event"] as? String == "other_android_incoming" {
             let info = response.notification.request.content.userInfo
             OtherAndroidCallPresentationRequest.mark(info)

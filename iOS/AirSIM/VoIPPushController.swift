@@ -2195,3 +2195,26 @@ extension VoIPPushController: @preconcurrency PKPushRegistryDelegate {
         }
     }
 }
+
+// MARK: - Push addresses (fork: Bark-compatible pushes, relay push-keys.mjs)
+
+extension VoIPPushController {
+    /// POST /v1/push-keys/<action> as this iPhone. Works whatever the connection mode is:
+    /// the addresses belong to the relay identity, not to a calling route.
+    func pushKeysRequest(_ action: String, body: [String: Any] = [:]) async throws -> Data {
+        guard let registration = currentRegistration(allowLocalMode: true),
+              let url = RelayEndpoint.url(base: registration.relayURL, path: "v1/push-keys/\(action)") else {
+            throw CloudCommandError.failed("这台 iPhone 还没有在 AirSIM 中继登记，暂时无法管理推送地址")
+        }
+        var payload = body
+        payload["device_id"] = registration.deviceID
+        payload["device_secret"] = registration.deviceSecret
+        return try await relayRequestData(url: url, body: payload)
+    }
+
+    /// The address other systems push to, e.g. https://airsim.example/bark/<key>.
+    func pushAddress(for key: String) -> String? {
+        guard let registration = currentRegistration(allowLocalMode: true) else { return nil }
+        return RelayEndpoint.url(base: registration.relayURL, path: "bark/\(key)")?.absoluteString
+    }
+}
