@@ -74,8 +74,10 @@ assert_contains "$S" 'CloudSMSUploader.uploadTimestamp(source.optString("timesta
 assert_contains "$S" '"standalone_sms_upload_retry verdict="' \
   'SMS retry logs must tell an unreachable Relay from a refusing one'
 M="$ROOT/../android/phone-control-app/src/com/airsim/phonecontrol/StandaloneCloudMediaManager.java"
-assert_contains "$M" 'if ("answer".equals(action) && "outgoing".equals(descriptor.direction)) {' \
-  'an outgoing cloud answer must attach media instead of calling Telecom answer()'
+# Since upstream 0.9.9 the gateway answers an outgoing call's legacy `answer` as media preparation.
+G="$ROOT/../android/phone-control-app/src/com/airsim/phonecontrol/StandaloneAgentGateway.java"
+assert_contains "$G" 'It neither invokes Telecom.answer nor declares ACTIVE.' \
+  'an outgoing cloud answer must prepare media instead of calling Telecom answer()'
 assert_contains "$M" 'mediaRetry.outcome(error, CallRepository.state(descriptor.androidID),' \
   'a media session must ask the retry policy about every failed connect'
 assert_contains "$M" 'if (outcome != CloudCallRetryPolicy.MediaOutcome.RECONNECT)' \
