@@ -95,6 +95,11 @@ mkdir -p "$OUT"
   "$ROOT"/src/com/airsim/phonecontrol/FeedbackUploadPolicy.java \
   "$ROOT"/test/com/airsim/phonecontrol/FeedbackUploadPolicyTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.FeedbackUploadPolicyTests
+"$JAVAC" --release 17 -d "$OUT" \
+  "$ROOT/src/com/airsim/phonecontrol/SMSNotificationFallback.java" \
+  "$ROOT/test/com/airsim/phonecontrol/SMSNotificationFallbackTests.java"
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.SMSNotificationFallbackTests
+sh "$ROOT/test-sms-notification.sh"
 assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   '!FeedbackUploadPolicy.allows(trigger)' 'feedback upload must gate collection and network access'
 "$JAVAC" --release 17 -d "$OUT" \
@@ -273,6 +278,7 @@ assert_contains "$ROOT/src/com/airsim/phonecontrol/FeedbackUploader.java" \
   "$ROOT"/test/com/airsim/phonecontrol/AndroidAgentIdentityTests.java
 sh "$ROOT/verify-io-api.sh" "$OUT"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.CoreTests
+sh "$ROOT/test-voble-reconnect.sh"
 "$JAVA" -cp "$OUT:$CRYPTO_JAR" com.airsim.phonecontrol.SIMSlotObserverTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PairingPeerPolicyTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.PrivateNetworkPolicyTests
@@ -321,6 +327,15 @@ sh "$ROOT/verify-io-api.sh" "$DIAGNOSTICS_OUT"
   "$ROOT"/test/com/airsim/phonecontrol/RemoteAudioWatchdogTests.java
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.RemoteAudioWatchdogTests
 "$JAVA" -cp "$OUT" com.airsim.phonecontrol.BoundedAudioOperationTests
+
+"$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
+  "$ROOT"/src/com/airsim/phonecontrol/LocalAudioIsolationController.java \
+  "$ROOT"/src/com/airsim/phonecontrol/IsolationRecoveryJournal.java \
+  "$ROOT"/src/com/airsim/phonecontrol/IsolationLease.java \
+  "$ROOT"/test/com/airsim/phonecontrol/IsolationRecoveryJournalTests.java \
+  "$ROOT"/test/com/airsim/phonecontrol/LocalAudioIsolationControllerTests.java
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.LocalAudioIsolationControllerTests
+"$JAVA" -cp "$OUT" com.airsim.phonecontrol.IsolationRecoveryJournalTests
 
 "$JAVAC" --release 17 -cp "$OUT" -d "$OUT" \
   "$ROOT"/src/com/airsim/phonecontrol/VoWLANNetworkRecoveryGate.java \
@@ -394,7 +409,11 @@ sh "$ROOT/test-privileged-sms.sh"
 # Read-only SIM mapping: core Telecom fixtures plus the actual privileged service.
 "$JAVAC" --release 17 -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" -d "$OUT/privileged-sms" \
   "$ROOT/test/com/airsim/phonecontrol/PrivilegedSIMMappingTests.java"
-"$JAVA" -cp "$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
+# The core suite's no-op JSON stub cannot exercise a real Binder metadata reply.
+mkdir -p "$OUT/sim-mapping-json"
+"$JAVAC" --release 17 -d "$OUT/sim-mapping-json" \
+  "$ROOT/test/privileged-sms/org/json/JSONObject.java"
+"$JAVA" -cp "$OUT/sim-mapping-json:$OUT:$OUT/privileged-sms:$ANDROID_JAR" com.airsim.phonecontrol.PrivilegedSIMMappingTests
 
 sh "$ROOT/test-e2e-sms.sh"
 

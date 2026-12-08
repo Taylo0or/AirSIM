@@ -580,7 +580,8 @@ struct WarmShellView: View {
                     .modifier(WarmTabBarSpace(height: tabBarHeight))
                     .navigationDestination(isPresented: $showingConversation) {
                         if let sender = conversationSender {
-                            MessageThreadView(sender: sender).id(sender).toolbar(.hidden, for: .tabBar)
+                            MessageThreadView(sender: sender, onBack: { showingConversation = false })
+                                .id(sender).toolbar(.hidden, for: .tabBar)
                         }
                     }
             }

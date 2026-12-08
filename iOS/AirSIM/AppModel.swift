@@ -331,6 +331,7 @@ final class AppModel: ObservableObject {
             callerName: { contacts.displayName(for: $0) })
     } }
     @Published var messages: [SMSMessage] = [] { didSet { refreshHistoryAttention() } }
+    @Published private var smsSubmissionFeedbackByDevice: [String: SMSSubmissionFeedback] = [:]
     @Published private(set) var unreadMessageIDs: Set<String> = []
     @Published private(set) var unseenMissedCallIDs: Set<String> = []
     @Published var numberInput = ""
@@ -351,11 +352,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var pendingOutgoingCall: CallRecord?
     @Published private(set) var callPresentationSurface: CallPresentationSurface?
     @Published private(set) var cloudCallAudioState: CloudCallAudioState = .idle
+    @Published private(set) var cloudAnswerProgress: CloudAnswerProgress?
     @Published private(set) var callLifecycleSnapshot: CallLifecycleSnapshot = .idle
     private var outgoingAttemptID = UUID()
     private var outgoingIntentGate = OutgoingDialIntentGate()
     private var dialSubmissionInFlight = false
     private var directDialIntentID: UUID?
+    private var outgoingLineOverrides: [UUID: RecentCallDialTarget] = [:]
     private var localEndUUID: UUID?
     private var endFeedback = OutgoingEndFeedbackPolicy()
     private var callEndFeedbackRevision: UInt64 = 0
@@ -379,8 +382,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var pairedDeviceRecords = PairedAndroidDeviceStore.records()
     let incomingNotifier = IncomingCallNotifier.shared
     let incomingSMSNotifier = IncomingSMSNotifier()
-    let liveActivity = LiveActivityController()
+    let liveActivity: LiveActivityController
     private var liveActivityAgentPage = 0
+    private var liveActivityAgentToReveal: String?
 
     private let historyStore: LocalHistoryStore
     private let pairedDeviceDefaults: UserDefaults
@@ -590,6 +594,7 @@ final class AppModel: ObservableObject {
         guard push.agentID == key.agentID, callLifecycleSnapshot.callUUID == push.uuid,
               callLifecycleSnapshot.callID == push.callID, callLifecycleSnapshot.generation == push.generation,
               callLifecycleSnapshot.state == .ringing, deviceCalls.active == nil,
+              currentCallTransport != .cloud,
               status.lastPollError.isEmpty, let call = status.active, !call.isTerminal,
               ["incoming", "waiting"].contains(call.state),
               let event = deviceCalls.latestEvent(for: key), event.state == .ringing,
@@ -878,7 +883,7 @@ final class AppModel: ObservableObject {
         let uuid = UUID()
         deviceCallRouter.systemUUID = { uuid }
         let route = try await deviceCallRouter.dial(agentID: target, number: number, mode: .vowlan,
-            reservationID: requestID, simAccount: selectedSIMSlotID(for: target), operationID: requestID.uuidString.lowercased())
+            reservationID: requestID, simAccount: try simSelection(for: target, slots: simSlots(for: target)).commandAccount(), operationID: requestID.uuidString.lowercased())
         guard let target = deviceCallRouter.wlanTarget(for: route.systemUUID, agentID: target) else { throw DeviceCallRoutingError.stale }
         return (target.route, target.api, target.backendID, localPresentationID(route.key))
     }
@@ -960,6 +965,8 @@ final class AppModel: ObservableObject {
             endedAt: state.isTerminal ? Date() : nil, missed: false)
         record.slotIndex = event.slotIndex ?? (previous?.id == id ? previous?.slotIndex : nil)
         record.sourceAgentID = key.agentID
+        record.sourceCallID = event.backendCallID ?? event.callID
+        record.androidID = event.callID
         record.connectedAt = ownedRecords[key]?.connectedAt ?? (state == .active ? (callConnectedAt ?? Date()) : nil)
         guard applyCallLifecycle(.init(callID: id, callUUID: route.systemUUID, generation: route.presentationGeneration ?? key.generation,
             state: state, source: source, timestamp: Date(), traceID: nil, failure: nil)) else { return false }
@@ -999,9 +1006,12 @@ final class AppModel: ObservableObject {
                     generation: key.generation, number: event.number, agentID: key.agentID)
                 callKit.reportIncomingPush(incoming) { [weak self] error in
                     guard let self, self.presentedDeviceCall == key, let error else { return }
-                    self.errorMessage = error.localizedDescription
+                    if CallKitIncomingReportPolicy.filterReason(for: error) == nil {
+                        self.errorMessage = error.localizedDescription
+                    }
                     self.updateOwnedPrimaryAlerts(self.remoteCall)
                 }
+                callKit.observeCallHistory(record, systemUUID: route.systemUUID)
             }
             updateOwnedPrimaryAlerts(record)
             callPresentationSurface = callPresentationSurface ?? (appIsActive ? .app : .system)
@@ -1047,23 +1057,9 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     private func persistDeviceHistory(_ records: [CallRecord], agentID: String) -> Bool {
-        var byID = Dictionary(callHistory.map { ($0.id, $0) }, uniquingKeysWith: { a, b in a.updatedAt > b.updatedAt ? a : b })
-        for raw in records {
-            var record = raw.scopedHistory(to: agentID)
-            if let old = byID[record.id] {
-                record = record.preservingHistoryEvidence(from: old)
-                if old.historyEstimated != true && record.historyEstimated == true {
-                    var preserved = old.preservingHistoryEvidence(from: record)
-                    preserved.connectedAt = old.connectedAt ?? record.connectedAt
-                    byID[record.id] = preserved
-                    continue
-                }
-                if old.historyEstimated == record.historyEstimated && old.updatedAt > record.updatedAt { continue }
-            }
-            byID[record.id] = record
-        }
-        callHistory = normalizedCallHistory(Array(byID.values))
-        return historyStore.saveCallHistory(callHistory)
+        guard let stored = historyStore.ingestCallHistory(records.map { $0.scopedHistory(to: agentID) }) else { return false }
+        callHistory = normalizedCallHistory(stored)
+        return true
     }
     private var appIsActive = true
     private let initialPermissionCoordinator = InitialPermissionCoordinator()
@@ -1228,7 +1224,7 @@ final class AppModel: ObservableObject {
         }
 
         for id in localDevices.agentIDs {
-            guard let health = localDevices.metadata(for: id), PairedAndroidDeviceStore.permits(id) else { continue }
+            guard let health = localDevices.presentationMetadata(for: id), PairedAndroidDeviceStore.permits(id) else { continue }
             let previous = values[id]
             values[id] = .init(id: id, deviceName: health.deviceName ?? previous?.deviceName ?? "Android 手机",
                 phoneNumber: Self.agentPhoneNumber(health.phoneNumber, slots: health.simSlots),
@@ -1323,6 +1319,25 @@ final class AppModel: ObservableObject {
     // MARK: - SIM / PhoneAccount selection
 
     private var simSlotOverrides: [String: [AndroidSIMSlot]] = [:]
+    private var voWLANSIMTelemetry: [String: (route: LocalAgentRoute, slots: [AndroidSIMSlot], receivedAt: Date)] = [:]
+
+    private func voWLANRouteForDisplay(agentID: String) -> LocalAgentRoute? {
+        if let route = localDevices.presentationRoute(for: agentID) { return route }
+        guard let endpoint = vowlan.availability.endpoint,
+              vowlan.verifiedAgentIDForDisplay(at: endpoint) == agentID,
+              let credential = credentialForVoWLANEndpoint(endpoint) else { return nil }
+        return .vowlan(endpoint: endpoint, credential: credential)
+    }
+
+    private func voWLANSIMSlotsForDisplay(agentID: String) -> [AndroidSIMSlot]? {
+        guard let route = voWLANRouteForDisplay(agentID: agentID) else { return nil }
+        let directory = localDevices.simTelemetry(for: agentID, forDisplay: true)
+        if let telemetry = voWLANSIMTelemetry[agentID], telemetry.route == route,
+           telemetry.receivedAt.timeIntervalSinceReferenceDate >= (directory?.receivedAt ?? .distantPast).timeIntervalSinceReferenceDate {
+            return telemetry.slots
+        }
+        return directory?.slots
+    }
 
     private func simSlotPreferenceKey(_ agentID: String) -> String {
         "airsim.sim-account.\(agentID)"
@@ -1334,6 +1349,11 @@ final class AppModel: ObservableObject {
         let cloudSlots = (cloudAgentDirectory ?? cloudAgentStatus)?.agents
             .first { $0.agentID == agentID }?.simSlots
         if ConnectionModePreference.selected() == .cloud { return cloudSlots ?? [] }
+        if ConnectionModePreference.selected() != .bluetooth,
+           let live = voWLANSIMSlotsForDisplay(agentID: agentID) { return live }
+        if let bundle = vobleHub.retainedBundle(for: agentID),
+           bundle.central.authenticatedIdentity == agentID,
+           let live = bundle.central.deviceInformation?.simSlots { return live }
         if let slots = simSlotOverrides[agentID], !slots.isEmpty { return slots }
         if let bundle = vobleHub.retainedBundle(for: agentID),
            let slots = bundle.central.deviceInformation?.simSlots, !slots.isEmpty {
@@ -1351,36 +1371,57 @@ final class AppModel: ObservableObject {
 
     /// Use the current authenticated transport's roster, including an empty roster
     /// after SIM removal. The selection override is not live signal telemetry.
-    private func simSignals(for agentID: String) -> [SIMSignalSummary] {
-        let agent = pairedAndroidAgents.first { $0.id == agentID }
+    private func simSignals(for agentID: String, allowCached: Bool = true) -> [SIMSignalSummary] {
+        let cached = lastWidgetSnapshot?.devices.first(where: { $0.id == agentID })?.simSignals
         let slots: [AndroidSIMSlot]?
         if ConnectionModePreference.selected() == .cloud {
-            slots = (cloudAgentDirectory ?? cloudAgentStatus)?.agents.first { $0.agentID == agentID }?.simSlots
-        } else if agent?.bluetoothOnline == true,
-                  ConnectionModePreference.selected() == .bluetooth,
-                  let values = vobleHub.retainedBundle(for: agentID)?.central.deviceInformation?.simSlots {
+            let cloud = (cloudAgentDirectory ?? cloudAgentStatus)?.agents.first { $0.agentID == agentID }
+            return SIMSignalSummary.displayRows(live: cloud?.signalSummaries(),
+                cached: cached, allowCached: allowCached)
+        } else if ConnectionModePreference.selected() == .bluetooth,
+                  let values = vobleHub.bundle(for: agentID)?.central.deviceInformation?.simSlots {
             slots = values
-        } else if agent?.vowlanOnline == true,
-                  let values = localDevices.metadata(for: agentID)?.simSlots {
+        } else if let values = voWLANSIMSlotsForDisplay(agentID: agentID) {
             slots = values
-        } else if agent?.bluetoothOnline == true,
-                  let values = vobleHub.retainedBundle(for: agentID)?.central.deviceInformation?.simSlots {
+        } else if let values = vobleHub.bundle(for: agentID)?.central.deviceInformation?.simSlots {
             slots = values
-        } else if agent?.cloudOnline == true {
-            slots = (cloudAgentDirectory ?? cloudAgentStatus)?.agents.first { $0.agentID == agentID }?.simSlots
+        } else if let cloud = cloudStatusForPresentation?.agents.first(where: { $0.agentID == agentID && $0.cloudOnline }) {
+            return SIMSignalSummary.displayRows(live: cloud.signalSummaries(),
+                cached: cached, allowCached: allowCached)
         } else { slots = nil }
         return SIMSignalSummary.displayRows(
             live: slots.map(AndroidSIMSlot.signalSummaries),
-            cached: lastWidgetSnapshot?.devices.first(where: { $0.id == agentID })?.simSignals)
+            cached: cached, allowCached: allowCached)
+    }
+
+    private func simSelection(for agentID: String, slots: [AndroidSIMSlot]?) -> SIMAccountSelection {
+        SIMAccountSelection.resolve(savedID: UserDefaults.standard.string(forKey: simSlotPreferenceKey(agentID)), slots: slots)
     }
 
     func selectedSIMSlotID(for agentID: String) -> String? {
-        let slots = simSlots(for: agentID)
-        guard !slots.isEmpty else { return nil }
-        let key = simSlotPreferenceKey(agentID)
-        if let saved = UserDefaults.standard.string(forKey: key),
-           slots.contains(where: { $0.id == saved }) { return saved }
-        return slots.first(where: { $0.isDefault == true })?.id ?? slots.first?.id
+        simSelection(for: agentID, slots: simSlots(for: agentID)).selectedID
+    }
+
+    func recentCallSIMPresentation(for call: CallRecord) -> RecentCallSIMPresentation {
+        guard let agentID = call.sourceAgentID, !agentID.isEmpty,
+              PairedAndroidDeviceStore.permits(agentID) else {
+            return .init(call: call, deviceID: nil, deviceName: nil, slots: nil)
+        }
+        let bluetooth = vobleHub.bundle(for: agentID)?.central.deviceInformation
+        let wlan = voWLANSIMSlotsForDisplay(agentID: agentID)
+        let cloud = (cloudAgentDirectory ?? cloudAgentStatus)?.agents.first { $0.agentID == agentID }
+        let slots: [AndroidSIMSlot]?
+        switch ConnectionModePreference.selected() {
+        case .cloud: slots = cloud?.simSlots ?? wlan ?? bluetooth?.simSlots
+        case .bluetooth: slots = bluetooth?.simSlots ?? wlan ?? cloud?.simSlots
+        default: slots = wlan ?? bluetooth?.simSlots ?? cloud?.simSlots
+        }
+        let cached = lastWidgetSnapshot?.devices.first { $0.id == agentID }
+        let name = pairedDeviceRecords.first(where: { $0.id == agentID })?.deviceName
+            ?? localDevices.metadata(for: agentID)?.deviceName ?? bluetooth?.deviceName
+            ?? cloud?.deviceName ?? cached?.name
+        return .init(call: call, deviceID: agentID, deviceName: name,
+                     slots: slots, cachedSignals: cached?.simSignals)
     }
 
     func selectedSIMSlot(for agentID: String) -> AndroidSIMSlot? {
@@ -1389,9 +1430,33 @@ final class AppModel: ObservableObject {
     }
 
     func selectSIMSlot(_ id: String, for agentID: String) {
-        guard simSlots(for: agentID).contains(where: { $0.id == id }) else { return }
+        guard simSlots(for: agentID).filter({ $0.id == id }).count == 1 else { return }
         UserDefaults.standard.set(id, forKey: simSlotPreferenceKey(agentID))
         objectWillChange.send()
+    }
+
+    /// A cloud diagnostic offers only the bound device's fresh, confirmed accounts.
+    var cloudSIMSelectionRepair: SIMSelectionRepair? {
+        let age = cloudStatusNow().timeIntervalSince(lastCloudStatusReceivedAt)
+        guard CloudModePreference.isEnabled(), !RelayEgressGate.shared.isBlocked,
+              age >= 0, age < 150,
+              let status = cloudAgentDirectory ?? cloudAgentStatus,
+              let target = AndroidAgentBindingPreference.selected() ?? status.activeAgentID,
+              let agent = status.agents.first(where: { $0.agentID == target }), agent.cloudOnline,
+              let slots = agent.simSlots else { return nil }
+        return SIMSelectionRepair(agentID: target,
+            savedID: UserDefaults.standard.string(forKey: simSlotPreferenceKey(target)), slots: slots)
+    }
+
+    @discardableResult
+    func confirmCloudSIMSelection(_ id: String, repair: SIMSelectionRepair) -> Bool {
+        guard activeCall == nil, remoteCall == nil, pendingOutgoingCall == nil,
+              let current = cloudSIMSelectionRepair,
+              let confirmed = repair.confirmedID(id, agentID: current.agentID,
+                  currentSavedID: current.previousID, currentSlots: current.choices) else { return false }
+        UserDefaults.standard.set(confirmed, forKey: simSlotPreferenceKey(repair.agentID))
+        objectWillChange.send()
+        return true
     }
 
     func selectedSMSSlotID(for agentID: String, recipient: String? = nil) -> String? {
@@ -1403,7 +1468,7 @@ final class AppModel: ObservableObject {
         }
         let suggested = slots.first { slot in
             guard let lastLine else { return false }
-            return slot.label == lastLine || slot.slotIndex.map { "SIM \($0 + 1)" == lastLine } == true
+            return E2ESMSPush.simSlot(lastLine) != nil && slot.displaySlotTitle == lastLine
         }?.id
         return SMSSIMPreference.selectedID(agentID: agentID, slots: slots, recipient: recipient, suggestedID: suggested)
     }
@@ -1488,6 +1553,7 @@ final class AppModel: ObservableObject {
         // Block before awaiting unpair, so delayed discovery/status callbacks cannot restore it.
         PairedAndroidDeviceStore.forget(agentID)
         SMSSIMPreference.forget(agentID: agentID)
+        voWLANSIMTelemetry.removeValue(forKey: agentID)
         if CloudAgentTargetStore.last() == agentID {
             CloudAgentTargetStore.forget()
         }
@@ -1552,7 +1618,9 @@ final class AppModel: ObservableObject {
         guard PairedAndroidDeviceStore.permits(agentID) else { return }
         AndroidAgentBindingPreference.set(agentID)
         CloudAgentTargetStore.remember(agentID)
-        liveActivityAgentPage = 0
+        // Keep the selected row visible even if reconnecting moves it across
+        // the online-first pages. Explicit paging clears this focus.
+        liveActivityAgentToReveal = agentID
         if let peer = PairedAndroidDeviceStore.peripheralID(for: agentID) { vobleHub.select(peripheralID: peer) }
         vobleHub.ensureConnected(agentID: agentID)
         vowlan.bind(to: agentID)
@@ -1681,7 +1749,7 @@ final class AppModel: ObservableObject {
         if let simAccount {
             let confirmed = (cloudAgentDirectory ?? cloudAgentStatus)?.agents
                 .first { $0.agentID == target.agentID }?.simSlots
-            guard confirmed?.contains(where: { $0.id == simAccount }) == true else {
+            guard confirmed?.filter({ $0.id == simAccount }).count == 1 else {
                 throw CloudCommandError.failed("云端尚未确认所选 SIM，请更新安卓与 Relay 并运行云端自检后重试")
             }
         }
@@ -1758,6 +1826,28 @@ final class AppModel: ObservableObject {
         await cloudStatusRefreshTask?.value
     }
 
+    func acceptCloudDiagnosticStatus(_ status: CloudAgentStatus) {
+        guard CloudModePreference.isEnabled(), !RelayEgressGate.shared.isBlocked else { return }
+        cloudAgentStatus = status
+        cloudAgentDirectory = status
+        cloudStatusError = nil
+        lastCloudStatusReceivedAt = cloudStatusNow()
+        Task { await self.refreshLiveActivityIdle(force: false) }
+        if let target = try? cloudTarget(status: status, bound: boundAgentID,
+                                         requireOnline: false) {
+            CloudAgentTargetStore.remember(target.agentID)
+        }
+        rememberVerifiedDevices()
+        lastCloudStatusRefresh = cloudStatusNow()
+        if !vowlan.availability.isOnlineForDisplay {
+            connectionSummary = ModuleConnectionPolicy.summary(
+                localControlReachable: false,
+                cloudHeartbeatFresh: status.cloudOnline,
+                cellularState: status.cellularState
+            )
+        }
+    }
+
     @discardableResult
     func refreshCloudStatusForDiagnostics() async -> CloudAgentStatus? {
         guard CloudModePreference.isEnabled() else {
@@ -1768,24 +1858,7 @@ final class AppModel: ObservableObject {
         }
         do {
             let status = try await cloudStatusFetcher()
-            cloudAgentStatus = status
-            cloudAgentDirectory = status
-            cloudStatusError = nil
-            lastCloudStatusReceivedAt = cloudStatusNow()
-            Task { await self.refreshLiveActivityIdle(force: false) }
-            if let target = try? cloudTarget(status: status, bound: boundAgentID,
-                                             requireOnline: false) {
-                CloudAgentTargetStore.remember(target.agentID)
-            }
-            rememberVerifiedDevices()
-            lastCloudStatusRefresh = cloudStatusNow()
-            if !vowlan.availability.isOnlineForDisplay {
-                connectionSummary = ModuleConnectionPolicy.summary(
-                    localControlReachable: false,
-                    cloudHeartbeatFresh: status.cloudOnline,
-                    cellularState: status.cellularState
-                )
-            }
+            acceptCloudDiagnosticStatus(status)
             return status
         } catch {
             // Diagnostics must not destroy the last valid target. Keep the
@@ -1869,6 +1942,7 @@ final class AppModel: ObservableObject {
          localDirectory: LocalDeviceDirectory? = nil,
          bluetoothHub: VoBLEDeviceHub? = nil,
          callKitController: CallKitController? = nil,
+         liveActivityController: LiveActivityController? = nil,
          historyStore: LocalHistoryStore? = nil,
          pairedDeviceDefaults: UserDefaults = .standard,
          cloudStatusFetcher: @escaping @MainActor () async throws -> CloudAgentStatus = {
@@ -1886,12 +1960,17 @@ final class AppModel: ObservableObject {
         self.historyStore = historyStore ?? LocalHistoryStore()
         self.pairedDeviceDefaults = pairedDeviceDefaults
         self.callKit = callKitController ?? .shared
+        self.liveActivity = liveActivityController ?? LiveActivityController()
         (UIApplication.shared.delegate as? AirSIMNotificationDelegate)?
             .releaseColdLaunchHandler()
         self.vobleHub = bluetoothHub ?? VoBLEDeviceHub()
         self.deviceBackendOverride = deviceBackend
         if let localDirectory { self.localDevices = localDirectory }
         audio.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: LocalHistoryStore.callHistoryDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.restoreLocalHistory() }
             .store(in: &cancellables)
         let runtimePolicy = ConnectionModeRuntimePolicy(mode: ConnectionModePreference.selected())
         VoIPPushController.shared.callInProgress = { [weak self] in
@@ -1912,7 +1991,10 @@ final class AppModel: ObservableObject {
         localDevices.onCallEvent = { [weak self] event in _ = self?.receiveOwnedCallEvent(event) }
         objectWillChange.throttle(for: .seconds(2), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.publishWidgetSnapshot() }
+                Task { @MainActor [weak self] in
+                    self?.publishWidgetSnapshot()
+                    await self?.refreshLiveActivityIdle(force: false)
+                }
             }.store(in: &cancellables)
         localDevices.onHistory = { [weak self] records, source in self?.persistDeviceHistory(records, agentID: source) ?? false }
         localDevices.objectWillChange.sink { [weak self] _ in
@@ -1931,6 +2013,10 @@ final class AppModel: ObservableObject {
         IPhoneCloudCallSession.shared.onAudioEngineStarted = { [weak self] in
             self?.audio.retryRequestedSpeakerRoute()
         }
+        cloudAnswerProgress = IPhoneCloudCallSession.shared.answerProgress.progress
+        IPhoneCloudCallSession.shared.onAnswerProgress = { [weak self] progress in
+            self?.cloudAnswerProgress = progress
+        }
         IPhoneCloudCallSession.shared.onAudioStateChange = { [weak self] state in
             self?.cloudCallAudioState = state
             if state.isConnected { self?.audio.retryRequestedSpeakerRoute() }
@@ -1938,7 +2024,15 @@ final class AppModel: ObservableObject {
         IPhoneCloudCallSession.shared.onLifecycleEvent = { [weak self] event in
             guard let self else { return }
             guard self.deviceCalls.active == nil else { return }
-            let applied = self.applyCallLifecycle(event)
+            let applied: Bool
+            if let incoming = IPhoneCloudCallSession.shared.call,
+               IPhoneCloudCallSession.shared.answered,
+               event.state == .connecting || event.state == .active {
+                applied = self.reconcileAcceptedCloudCall(incoming, state: event.state,
+                    audioState: IPhoneCloudCallSession.shared.audioState, source: event.source)
+            } else {
+                applied = self.applyCallLifecycle(event)
+            }
             if event.state.isTerminal {
                 self.callPresentationSurface = nil
                 if event.state == .failed { self.errorMessage = event.failure }
@@ -2027,19 +2121,14 @@ final class AppModel: ObservableObject {
            callKit.matchesCurrentCall(callID: incoming.callID, uuid: incoming.uuid,
                 agentID: incoming.agentID, generation: incoming.generation) {
             callKitDidReceiveIncoming(incoming)
-            let session = IPhoneCloudCallSession.shared
-            if (ConnectionModePreference.selected() != .bluetooth || incoming.isVirtual),
-               callLifecycleSnapshot.callUUID == incoming.uuid,
-               session.call?.uuid == incoming.uuid, session.lifecycleState.representsCall {
-                _ = applyCallLifecycle(.init(callID: incoming.callID, callUUID: incoming.uuid,
-                    generation: incoming.generation, state: session.lifecycleState, source: .relay,
-                    timestamp: Date(), traceID: nil, failure: nil))
-            } else if (ConnectionModePreference.selected() != .bluetooth || incoming.isVirtual),
-                      callLifecycleSnapshot.callUUID == incoming.uuid, callKit.currentCallIsAnswered {
-                // CallKit accepting the answer UI does not establish a BLE call.
-                // Keep BLE ringing until authenticated Telecom state arrives.
-                applyCurrentCallIntent(.active, source: .callKit)
-                updateRemoteCallState("active")
+            if !restoreAcceptedCloudCall(),
+               ConnectionModePreference.selected() != .bluetooth || incoming.isVirtual,
+               callKit.currentCallIsAnswered {
+                // Virtual calls have no remote Agent acknowledgement. Physical
+                // calls remain connecting until the backend confirms active.
+                let state: CallLifecycleState = incoming.isVirtual ? .active : .connecting
+                applyCurrentCallIntent(state, source: .callKit)
+                updateRemoteCallState(state.callRecordState)
             }
         }
     }
@@ -2284,7 +2373,8 @@ final class AppModel: ObservableObject {
                 moduleOnline: localRouteReady,
                 cloudOnline: cloudReady,
                 transport: transport,
-                radio: nil,
+                radio: self.liveActivityRadio,
+                radioObservedAt: self.liveActivityRadioObservedAt,
                 agent: self.liveActivityAgentSnapshot,
                 appIsActive: self.appIsActive)
         }
@@ -2311,7 +2401,7 @@ final class AppModel: ObservableObject {
         presentManagedCallAfterForegroundTransition()
         // ActivityKit may have ended the card overnight. Reconcile the display
         // from device/call state immediately, without waiting for network I/O.
-        refreshVoBLELiveActivity()
+        Task { [weak self] in await self?.refreshLiveActivityIdle() }
         publishWidgetSnapshot()
         restartPolling()
     }
@@ -2320,7 +2410,9 @@ final class AppModel: ObservableObject {
     func didBecomeActive() {
         appIsActive = true
         vobleHub.setApplicationIsBackground(false)
-        if voble.state == .ready { Task { await voble.refreshDeviceInformation() } }
+        if voble.state == .ready {
+            Task { await voble.refreshDeviceInformation(preserveCachedUntilResponse: true) }
+        }
         let discoveryWasAlreadyStarted = initialPermissionCoordinator.didStartDiscovery
         let callWasActive = callLifecycleSnapshot.state.representsCall
             || IPhoneCloudCallSession.shared.hasActiveCall
@@ -2371,7 +2463,7 @@ final class AppModel: ObservableObject {
         presentManagedCallAfterForegroundTransition()
         // Card expiry is presentation-only; never change connectivity or the
         // PushKit/CallKit lifecycle to restore the foreground presentation.
-        refreshVoBLELiveActivity()
+        Task { [weak self] in await self?.refreshLiveActivityIdle() }
         publishWidgetSnapshot()
         restartPolling()
     }
@@ -2444,6 +2536,11 @@ final class AppModel: ObservableObject {
         if hasStarted { restartPolling() }
     }
 
+    func setLiveActivityFromShortcut(_ enabled: Bool) async {
+        setLiveActivityEnabled(enabled)
+        if !enabled { await liveActivity.stop() }
+    }
+
     func setLiveActivityEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: LiveActivityVisibilityPreference.key)
         liveActivity.setEnabled(enabled)
@@ -2466,7 +2563,8 @@ final class AppModel: ObservableObject {
                     cloudOnline: CloudModePreference.isEnabled()
                         && self.cloudAgentStatus?.cloudOnline == true,
                     transport: self.liveActivityTransport,
-                    radio: self.modemStatus,
+                    radio: self.liveActivityRadio,
+                    radioObservedAt: self.liveActivityRadioObservedAt,
                     agent: self.liveActivityAgentSnapshot,
                     appIsActive: self.appIsActive
                 )
@@ -2639,6 +2737,15 @@ final class AppModel: ObservableObject {
             let result = try await nextAgentEvent()
             let status = result.call
             guard !Task.isCancelled, generation == pollingGeneration else { return }
+            if let agentID = result.agentID, let slots = result.simSlots,
+               PairedAndroidDeviceStore.permits(agentID), voWLANRouteForDisplay(agentID: agentID) == result.api.route {
+                let previous = voWLANSIMTelemetry[agentID]
+                if previous?.route != result.api.route || previous?.slots != slots {
+                    voWLANSIMTelemetry[agentID] = (result.api.route, slots, Date())
+                    objectWillChange.send()
+                    Task { [weak self] in await self?.refreshLiveActivityIdle(force: false) }
+                }
+            }
             let canonicalSource = result.agentID.flatMap { source in
                 localDevices.metadata(for: source)?.canonicalCallIDs == true ? source : nil
             }
@@ -2817,7 +2924,8 @@ final class AppModel: ObservableObject {
                     callerName: current.map { self.contacts.displayName(for: $0.number) },
                     moduleOnline: true,
                     transport: self.liveActivityTransport,
-                    radio: self.modemStatus,
+                    radio: self.liveActivityRadio,
+                    radioObservedAt: self.liveActivityRadioObservedAt,
                     agent: self.liveActivityAgentSnapshot,
                     appIsActive: self.appIsActive
                 )
@@ -2912,7 +3020,8 @@ final class AppModel: ObservableObject {
                     moduleOnline: false,
                     cloudOnline: true,
                     transport: .cloud,
-                    radio: modemStatus,
+                    radio: liveActivityRadio,
+                    radioObservedAt: liveActivityRadioObservedAt,
                     agent: liveActivityAgentSnapshot,
                     appIsActive: appIsActive
                 )
@@ -2943,7 +3052,8 @@ final class AppModel: ObservableObject {
                     moduleOnline: false,
                     cloudOnline: true,
                     transport: .cloud,
-                    radio: modemStatus,
+                    radio: liveActivityRadio,
+                    radioObservedAt: liveActivityRadioObservedAt,
                     agent: liveActivityAgentSnapshot,
                     appIsActive: appIsActive
                 )
@@ -2964,6 +3074,7 @@ final class AppModel: ObservableObject {
         let smsChanged: Bool
         let api: AirSIMAPI
         let agentID: String?
+        var simSlots: [AndroidSIMSlot]? = nil
     }
 
     func synchronizeSMS(from result: AgentPollResult) async {
@@ -3020,7 +3131,8 @@ final class AppModel: ObservableObject {
                     call: event.call,
                     smsChanged: shouldFetchSMS,
                     api: pollingAPI,
-                    agentID: sourceAgentID
+                    agentID: sourceAgentID,
+                    simSlots: event.simSlots
                 )
             } catch APIError.http(404, _) {
                 // 0.3.18 等旧 Agent 没有统一事件接口；保留兼容轮询直到模块升级。
@@ -3074,6 +3186,17 @@ final class AppModel: ObservableObject {
         )
     }
 
+    private var liveActivityRadioObservation: (route: LocalAgentRoute, date: Date)?
+    private var liveActivityRadioObservedAt: Date? {
+        liveActivityRadio == nil ? nil : liveActivityRadioObservation?.date
+    }
+    private var liveActivityRadio: ModemStatus? {
+        guard liveActivityTransport == .vowlan,
+              let observation = liveActivityRadioObservation,
+              observation.route == verifiedVoWLANAPI()?.route else { return nil }
+        return modemStatus
+    }
+
     private var liveActivityTransport: AirSIMCallActivityAttributes.ContentState.Transport? {
         switch currentCallTransport {
         case .vowlan: return .vowlan
@@ -3095,28 +3218,46 @@ final class AppModel: ObservableObject {
     }
 
     private var liveActivityAgentSnapshot: LiveActivityAgentSnapshot? {
-        let agents = LiveActivityAgentOrder.ordered(pairedAndroidAgents)
+        var agents = pairedAndroidAgents
+        // Signed VoWLAN verification can succeed before directory metadata arrives.
+        // Apply it only to the proven device, never to whichever row sorts first.
+        if let endpoint = vowlan.availability.endpoint,
+           let id = vowlan.verifiedAgentIDForDisplay(at: endpoint),
+           PairedAndroidDeviceStore.permits(id),
+           let index = agents.firstIndex(where: { $0.id == id }), !agents[index].vowlanOnline {
+            let agent = agents[index]
+            agents[index] = .init(id: id, deviceName: agent.deviceName, phoneNumber: agent.phoneNumber,
+                agentKind: agent.agentKind, cloudOnline: agent.cloudOnline, vowlanOnline: true,
+                bluetoothOnline: agent.bluetoothOnline, isCurrent: agent.isCurrent || boundAgentID == id)
+        }
+        agents = LiveActivityAgentOrder.onlineFirst(LiveActivityAgentOrder.ordered(agents))
         guard !agents.isEmpty else { return nil }
         let current = deviceCalls.active.flatMap { owner in
             agents.first { $0.id == owner.agentID }
-        } ?? agents.first(where: \.isCurrent)
+        } ?? agents.first(where: { $0.id == boundAgentID })
+            ?? agents.first(where: \.isCurrent)
         return LiveActivityAgentSnapshot(
             agent: current,
             pairedAgentCount: agents.count,
             agents: agents,
             currentID: current?.id,
             page: liveActivityAgentPage,
-            signals: Dictionary(uniqueKeysWithValues: agents.map { ($0.id, simSignals(for: $0.id)) })
+            revealingAgentID: liveActivityAgentToReveal,
+            // Widget history is not evidence of the current SIM roster. Do not
+            // resurrect a number here when the app has no authenticated data.
+            signals: Dictionary(uniqueKeysWithValues: agents.map { ($0.id, simSignals(for: $0.id, allowCached: false)) }),
+            showNumbers: LiveActivitySIMNumberPreference.isEnabled
         )
     }
 
     var liveActivityOrderedAgents: [AndroidAgentPresentation] {
-        LiveActivityAgentOrder.ordered(pairedAndroidAgents)
+        LiveActivityAgentOrder.onlineFirst(LiveActivityAgentOrder.ordered(pairedAndroidAgents))
     }
 
     func toggleLiveActivityAgentPin(_ agentID: String) {
         LiveActivityAgentOrder.togglePin(agentID)
         liveActivityAgentPage = 0
+        liveActivityAgentToReveal = nil
         objectWillChange.send()
         Task { await refreshLiveActivityIdle() }
     }
@@ -3125,17 +3266,22 @@ final class AppModel: ObservableObject {
         LiveActivityAgentOrder.move(agentID, by: delta,
             agents: pairedAndroidAgents)
         liveActivityAgentPage = 0
+        liveActivityAgentToReveal = nil
         objectWillChange.send()
         Task { await refreshLiveActivityIdle() }
     }
 
-    private var liveActivityPageCount: Int {
-        LiveActivityAgentPaging.pageCount(for: liveActivityOrderedAgents.count)
+    private func advanceLiveActivityAgentPage() {
+        let snapshot = liveActivityAgentSnapshot
+        liveActivityAgentToReveal = nil
+        guard let snapshot else { liveActivityAgentPage = 0; return }
+        let pages = LiveActivityAgentPaging.pageCount(for: snapshot.pairedAgentCount, pageSize: snapshot.pageSize)
+        liveActivityAgentPage = (snapshot.page + 1) % pages
     }
 
-    private func advanceLiveActivityAgentPage() {
-        liveActivityAgentPage = (LiveActivityAgentPaging.pageIndex(
-            liveActivityAgentPage, for: liveActivityOrderedAgents.count) + 1) % liveActivityPageCount
+    func refreshLiveActivitySIMVisibility() async {
+        liveActivityAgentPage = 0
+        await refreshLiveActivityIdle()
     }
 
     private static func pcmRoute(for route: LocalAgentRoute) -> PCMRoute {
@@ -3159,7 +3305,10 @@ final class AppModel: ObservableObject {
         async let radioRequest = try? api.modemStatus()
         let radio = await radioRequest
         guard !Task.isCancelled, generation == pollingGeneration, isOnline, appIsActive else { return }
-        if let radio, modemStatus != radio { modemStatus = radio }
+        if let radio {
+            if modemStatus != radio { modemStatus = radio }
+            liveActivityRadioObservation = (api.route, Date())
+        }
         updateLocalConnectionSummary(cellularState: radio?.cellularState ?? modemStatus?.cellularState)
         var lifecycleCall = lifecycleRecord(from: activeCall ?? remoteCall)
         await awaitCloudStatusForLiveActivity(call: lifecycleCall)
@@ -3169,7 +3318,8 @@ final class AppModel: ObservableObject {
             callerName: lifecycleCall.map { contacts.displayName(for: $0.number) },
             moduleOnline: true,
             transport: liveActivityTransport,
-            radio: modemStatus,
+            radio: liveActivityRadio,
+            radioObservedAt: liveActivityRadioObservedAt,
             agent: liveActivityAgentSnapshot,
             appIsActive: appIsActive
         )
@@ -3205,13 +3355,21 @@ final class AppModel: ObservableObject {
         return local + " · " + detail
     }
 
-    func dial() async {
+    func recentCallDialTarget(for call: CallRecord) -> RecentCallDialTarget? {
+        RecentCallDialTarget.resolveOrCurrentSelection(call: call,
+            pairedIDs: Set(pairedDeviceRecords.map(\.id).filter { PairedAndroidDeviceStore.permits($0) }),
+            slots: call.sourceAgentID.map { simSlots(for: $0) } ?? [])
+    }
+
+    func dial(line: RecentCallDialTarget? = nil) async {
         let number = Self.validatedNumber(numberInput)
         guard !number.isEmpty, !dialSubmissionInFlight,
               pendingOutgoingCall == nil, !callLifecycleSnapshot.state.representsCall else { return }
         dialSubmissionInFlight = true
         let intentID = UUID()
         directDialIntentID = intentID
+        outgoingLineOverrides.removeAll()
+        if let line { outgoingLineOverrides[intentID] = line }
         defer { dialSubmissionInFlight = false; directDialIntentID = nil }
         callPresentationSurface = .app
         let now = Date()
@@ -3228,12 +3386,15 @@ final class AppModel: ObservableObject {
         )
         debugDialLog(LocalModePreference.isEnabled() ? "本地模式直接呼出" : "开始提交 CallKit 系统呼出")
         await perform {
+            var submitted = false
+            defer { if !submitted { self.outgoingLineOverrides.removeValue(forKey: intentID) } }
             if LocalModePreference.isEnabled() {
                 try await self.callKitStart(number: number)
                 return
             }
             do {
                 try await self.callKit.startOutgoingCall(number: number, intentID: intentID)
+                submitted = true
                 debugDialLog("CallKit 呼出事务已提交")
             } catch CallKitBridgeError.unavailable {
                 // 受限签名或系统禁用 CallKit 时仍允许用户拨出，但不伪造系统 UUID。
@@ -3249,6 +3410,7 @@ final class AppModel: ObservableObject {
         // coming to foreground. Do not send a second answer transaction.
         if callKit.currentCallIsAnswered || IPhoneCloudCallSession.shared.answered {
             presentCurrentCallInApp()
+            await startCallAudioIfReady()
             return
         }
         // Repeated taps used to be dropped silently by perform()'s busy guard while the
@@ -3276,7 +3438,48 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Adopt only the exact accepted cloud call. System UI acceptance alone must
+    /// never fabricate an Agent active acknowledgement or steal a local call.
+    @discardableResult
+    func reconcileAcceptedCloudCall(_ incoming: IncomingVoIPCall, state: CallLifecycleState,
+                                    audioState: CloudCallAudioState,
+                                    source: CallLifecycleSource = .relay) -> Bool {
+        guard state == .connecting || state == .active,
+              ConnectionModePreference.selected() != .bluetooth || incoming.isVirtual,
+              deviceCalls.active == nil,
+              callLifecycleSnapshot.callID == incoming.callID,
+              callLifecycleSnapshot.callUUID == incoming.uuid,
+              callLifecycleSnapshot.generation == incoming.generation,
+              callLifecycleSnapshot.state == .ringing || callLifecycleSnapshot.state == .connecting
+                || callLifecycleSnapshot.state == .active else { return false }
+        if let pushed = pushedCallIdentity ?? callKit.currentIncomingPush,
+           pushed.agentID != incoming.agentID { return false }
+        if let released = deviceCallRouter.releaseIdlePresentation(systemUUID: incoming.uuid),
+           presentedDeviceCall == released { presentedDeviceCall = nil }
+        currentLocalAPI = nil
+        currentPCMRoute = nil
+        currentCallTransport = .cloud
+        lockedCallTransport = LockedCallTransport(transport: .cloud, generation: incoming.generation)
+        _ = applyCallLifecycle(.init(callID: incoming.callID, callUUID: incoming.uuid,
+            generation: incoming.generation, state: state, source: source,
+            timestamp: Date(), traceID: nil, failure: nil))
+        remoteCall = Self.remoteCallRecord(from: incoming,
+            state: callLifecycleSnapshot.state.callRecordState,
+            startedAt: remoteCall?.startedAt ?? Date())
+        cloudCallAudioState = audioState
+        return true
+    }
+
+    @discardableResult
+    private func restoreAcceptedCloudCall() -> Bool {
+        let session = IPhoneCloudCallSession.shared
+        guard session.answered, let incoming = session.call else { return false }
+        return reconcileAcceptedCloudCall(incoming, state: session.lifecycleState,
+                                         audioState: session.audioState)
+    }
+
     func presentCurrentCallInApp() {
+        restoreAcceptedCloudCall()
         if remoteCall == nil, let incoming = callKit.currentIncomingPush {
             let answered = callKit.currentCallIsAnswered || IPhoneCloudCallSession.shared.answered
             remoteCall = Self.remoteCallRecord(from: incoming, state: answered ? "active" : "incoming")
@@ -3295,7 +3498,12 @@ final class AppModel: ObservableObject {
                   hasLocalCall: lifecycleRecord(from: activeCall) != nil,
                   hasRemoteCall: lifecycleRecord(from: remoteCall) != nil
               ) else { return }
-        let answered = callKit.currentCallIsAnswered || IPhoneCloudCallSession.shared.answered
+        if restoreAcceptedCloudCall() {
+            callPresentationSurface = .app
+            Task { @MainActor [weak self] in await self?.startCallAudioIfReady() }
+            return
+        }
+        let answered = callKit.currentCallIsAnswered
         if remoteCall == nil, let incoming = callKit.currentIncomingPush {
             remoteCall = Self.remoteCallRecord(
                 from: incoming,
@@ -3308,6 +3516,7 @@ final class AppModel: ObservableObject {
     }
 
     func reject() async {
+        if let uuid = callLifecycleSnapshot.callUUID { WatchCallCoordinator.shared.endPhoneCall(uuid: uuid) }
         localEndUUID = callLifecycleSnapshot.callUUID
         if let key = presentedDeviceCall, let route = deviceCallRouter.route(for: key) {
             await perform(allowWhileBusy: true) {
@@ -3332,6 +3541,7 @@ final class AppModel: ObservableObject {
     }
 
     func hangup() async {
+        if let uuid = callLifecycleSnapshot.callUUID { WatchCallCoordinator.shared.endPhoneCall(uuid: uuid) }
         localEndUUID = callLifecycleSnapshot.callUUID
         if let key = presentedDeviceCall, let route = deviceCallRouter.route(for: key) {
             await perform(allowWhileBusy: true) {
@@ -3419,14 +3629,19 @@ final class AppModel: ObservableObject {
 
     /// Returns the island to standby without ending the persistent activity.
     @MainActor
-    private func refreshLiveActivityIdle(force: Bool = true) async {
+    func refreshLiveActivityIdle(force: Bool = true) async {
+        let transport = liveActivityTransport
+        let localOnline = isOnline
+            || (transport == .vowlan && verifiedVoWLANAPI() != nil)
+            || (transport == .bluetooth && boundBluetoothReady)
         await liveActivity.update(
             call: nil,
             callerName: nil,
-            moduleOnline: isOnline,
+            moduleOnline: localOnline,
             cloudOnline: CloudModePreference.isEnabled() && cloudAgentStatus?.cloudOnline == true,
-            transport: liveActivityTransport,
-            radio: modemStatus,
+            transport: transport,
+            radio: liveActivityRadio,
+            radioObservedAt: liveActivityRadioObservedAt,
             agent: liveActivityAgentSnapshot,
             appIsActive: appIsActive,
             force: force
@@ -3655,6 +3870,14 @@ final class AppModel: ObservableObject {
         return agentID.hasPrefix("voipms-")
     }
 
+    private var smsFeedbackDeviceID: String? { boundAgentID ?? currentAndroidAgent?.id }
+
+    func smsSubmissionFeedback(for recipient: String, at date: Date = Date()) -> SMSSubmissionFeedback? {
+        guard let id = smsFeedbackDeviceID, let feedback = smsSubmissionFeedbackByDevice[id],
+              feedback.isVisible(for: Self.validatedNumber(recipient), at: date) else { return nil }
+        return feedback
+    }
+
     func sendSMS(to phone: String, content: String) async -> Bool {
         guard let pending = beginPendingSMS(to: phone, content: content) else { return false }
         return await deliverPendingSMS(pending)
@@ -3679,6 +3902,11 @@ final class AppModel: ObservableObject {
         let target = Self.validatedNumber(phone)
         let body = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty, !body.isEmpty || mediaFile != nil, body.count <= 2_000 else { return nil }
+        // Upstream's protection window: refuse before anything shows as "发送中".
+        if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: Date()) > 0 {
+            errorMessage = feedback.message
+            return nil
+        }
         let smsAgentID = boundAtStart ?? currentAndroidAgent?.id
         let smsSlot = smsAgentID.flatMap { selectedSMSSlotID(for: $0, recipient: target) }
         let slotLabel = smsAgentID.flatMap { id in smsSIMSlots(for: id).first { $0.id == smsSlot }.map { slot in
@@ -3733,6 +3961,18 @@ final class AppModel: ObservableObject {
         var smsRoute = "none"
         var smsSlotLabel = "-"
         var enqueuedToCloud = false
+        let selectedFeedbackDeviceID = smsFeedbackDeviceID
+        var feedbackDeviceID = selectedFeedbackDeviceID
+        let submissionStartedAt = Date()
+        if let feedback = smsSubmissionFeedback(for: target), feedback.remainingSeconds(at: submissionStartedAt) > 0 {
+            // Upstream's device protection window: never submit again while it runs.
+            var final = pending.record
+            final.sendToken = nil
+            final.sendState = .failed
+            storeOutgoingSMS(final)
+            errorMessage = feedback.message
+            return false
+        }
         do {
             // The outgoing SMS selection is independent of the current call's
             // immutable PCM route and of the legacy default browser's status.
@@ -3777,6 +4017,7 @@ final class AppModel: ObservableObject {
                 throw CloudCommandError.failed("彩信只能通过云端的 voip.ms 线路发送")
             }
             if localReachable {
+                feedbackDeviceID = boundAtStart ?? resolvedSourceAgentID(for: localAPI!) ?? smsAgentID
                 result = try await localAPI!.sendSMS(to: target, message: body, simAccount: smsSlot)
             } else if voBLEReady {
                 let response = try await voble.sendSMS(
@@ -3800,6 +4041,7 @@ final class AppModel: ObservableObject {
                 if smsSlot != nil, route.agentID != smsAgentID {
                     throw CloudCommandError.failed("短信发送设备已变化，请重新选择发送卡")
                 }
+                feedbackDeviceID = route.agentID
                 // Persist the relay command identity first, so a relaunch can resync the result.
                 let cloudToken = SMSSendToken.cloud(commandID: pending.commandID, agentID: route.agentID)
                 pending.record.sendToken = cloudToken
@@ -3826,6 +4068,9 @@ final class AppModel: ObservableObject {
             } else {
                 throw CloudCommandError.cloudModeDisabled
             }
+            guard result.sent else {
+                throw APIError.unreadablePayload("短信发送结果尚未确认，请先核实收件方，避免重复发送。")
+            }
             let sentPhase = result.sent ? "sent" : "not_sent"
             let sentTitle = result.sent ? "短信已发送" : "短信未发送"
             let sentSegments = result.segments ?? 0
@@ -3845,6 +4090,7 @@ final class AppModel: ObservableObject {
             final.sendToken = nil
             final.sendState = result.sent ? nil : .failed
             storeOutgoingSMS(final)
+            if result.sent, let feedbackDeviceID { smsSubmissionFeedbackByDevice.removeValue(forKey: feedbackDeviceID) }
             if result.sent, let smsAgentID, let smsSlot {
                 SMSSIMPreference.select(smsSlot, agentID: smsAgentID, recipient: target)
             }
@@ -3852,13 +4098,17 @@ final class AppModel: ObservableObject {
             return result.sent
         } catch {
             let failureDetail = error.localizedDescription
+            let feedback = SMSSubmissionFeedback.make(detail: failureDetail, recipient: target,
+                startedAt: submissionStartedAt, now: Date(),
+                previous: feedbackDeviceID.flatMap { smsSubmissionFeedbackByDevice[$0] })
+            if let feedbackDeviceID { smsSubmissionFeedbackByDevice[feedbackDeviceID] = feedback }
             let failureType = String(describing: type(of: error))
             let failureRoute = smsRoute
             let failureSlot = smsSlotLabel
             Task {
                 await AgentVerboseTraceRecorder.shared.recordEvent(
-                    source: "ios", category: "sms", phase: "send_failed",
-                    title: "短信发送失败",
+                    source: "ios", category: "sms", phase: feedback.kind == .failed ? "send_failed" : "send_unconfirmed",
+                    title: feedback.kind == .failed ? "短信发送未完成" : "短信发送待确认",
                     detail: failureDetail,
                     fields: ["route": failureRoute, "slot": failureSlot,
                              "error_type": failureType],
@@ -3869,12 +4119,17 @@ final class AppModel: ObservableObject {
             if enqueuedToCloud, Self.isAmbiguousCloudSMSFailure(error) {
                 // The module may still send it; keep the token so a later resync can settle it.
                 final.sendState = .unconfirmed
+            } else if feedback.kind == .uncertain || feedback.kind == .busy {
+                // Upstream's verdict: the device may already have sent it. Never show it as failed.
+                final.sendState = .unconfirmed
+                final.sendToken = nil
             } else {
                 final.sendState = .failed
                 final.sendToken = nil
             }
             storeOutgoingSMS(final)
-            errorMessage = error.localizedDescription
+            // Raw device errors stay in diagnostics; the alert uses upstream's explanation.
+            errorMessage = selectedFeedbackDeviceID == smsFeedbackDeviceID ? feedback.message : error.localizedDescription
             return false
         }
     }
@@ -3942,7 +4197,7 @@ final class AppModel: ObservableObject {
         do {
             let result = try await api.sendSMS(to: recipient, message: body, simAccount: slot.id)
             guard result.sent else { return .failed("安卓报告短信未发送") }
-            let label = slot.slotIndex.map { "SIM \($0 + 1)" } ?? slot.label
+            let label = slot.displaySlotTitle
             saveSentMessage(recipient: recipient, content: body, agentID: agentID, simSlot: label)
             return .sent
         } catch {
@@ -4225,8 +4480,7 @@ final class AppModel: ObservableObject {
 
     func deleteCallHistory(ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        let remaining = callHistory.filter { !ids.contains($0.id) }
-        guard historyStore.saveCallHistory(remaining) else {
+        guard let remaining = historyStore.deleteCallHistory(ids: ids) else {
             errorMessage = "无法删除本机通话记录，请稍后重试"
             return
         }
@@ -4238,19 +4492,10 @@ final class AppModel: ObservableObject {
         restoreLocalHistory()
     }
 
-    /// 将磁盘副本并入当前内存，只增加或更新记录，绝不以空读取清掉界面数据。
+    /// 使用已事务合并的磁盘快照；读取失败时保留界面中的历史。
     private func restoreLocalHistory() {
-        let storedCalls = historyStore.loadCallHistory()
-        if !storedCalls.isEmpty {
-            var callsByID: [String: CallRecord] = [:]
-            for record in callHistory { callsByID[record.id] = record }
-            for record in storedCalls {
-                if let existing = callsByID[record.id], existing.updatedAt.timeIntervalSinceReferenceDate >= record.updatedAt.timeIntervalSinceReferenceDate {
-                    continue
-                }
-                callsByID[record.id] = record
-            }
-            callHistory = normalizedCallHistory(Array(callsByID.values))
+        if let storedCalls = historyStore.callHistorySnapshot() {
+            callHistory = normalizedCallHistory(storedCalls)
         }
 
         if let storedMessages = historyStore.messageSnapshot() {
@@ -4268,20 +4513,9 @@ final class AppModel: ObservableObject {
             }
             return callHistory
         }
-        var byID: [String: CallRecord] = [:]
-        for record in callHistory {
-            if let existing = byID[record.id], existing.updatedAt.timeIntervalSinceReferenceDate >= record.updatedAt.timeIntervalSinceReferenceDate { continue }
-            byID[record.id] = record
-        }
-        for record in remote {
-            if let local = byID[record.id], local.updatedAt > record.updatedAt {
-                continue
-            }
-            byID[record.id] = record
-        }
-        let merged = normalizedCallHistory(Array(byID.values))
-        if !remote.isEmpty, historyStore.saveCallHistory(merged) {
-            // 只有手机副本写入成功才确认模块，断线时模块仍会保留未交付队列。
+        guard let merged = historyStore.ingestCallHistory(remote) else { return callHistory }
+        if !remote.isEmpty {
+            // A retention limit may omit older rows; only acknowledge rows retained locally.
             let persistedIDs = Set(merged.map(\.id))
             let acknowledgedIDs = remote.map(\.id).filter { persistedIDs.contains($0) }
             try? await source.acknowledgeCallHistory(ids: acknowledgedIDs)
@@ -4475,7 +4709,8 @@ final class AppModel: ObservableObject {
 
     private func performCallAudioStartup() async {
         guard !Task.isCancelled else { return }
-        if let key = presentedDeviceCall, deviceCallRouter.route(for: key) != nil {
+        if currentCallTransport != .cloud,
+           let key = presentedDeviceCall, deviceCallRouter.route(for: key) != nil {
             guard deviceCallContext.media.owner == key, currentCallTransport == .vowlan else { return }
         }
         if WatchCallCoordinator.shared.ownsMedia(callID: activeCall?.id)
@@ -4578,12 +4813,13 @@ final class AppModel: ObservableObject {
         // Cold launch from CallKit can answer before Bonjour/VoWLAN discovery has
         // completed. Retry briefly instead of failing the call immediately.
         for attempt in 0..<20 {
+            guard !Task.isCancelled else { return nil }
             if let route = await readyVoWLANRoute(waitForProbe: false) { return route }
-            // A cloud media URL in the APNs payload does not mean the local
-            // route is ready. Keep waiting unless another call already owns
-            // the local presentation.
             if activeCall != nil { return nil }
-            if attempt < 19 { try? await Task.sleep(for: .milliseconds(400)) }
+            if attempt < 19 {
+                do { try await Task.sleep(for: .milliseconds(400)) }
+                catch { return nil }
+            }
         }
         return nil
     }
@@ -4689,7 +4925,7 @@ final class AppModel: ObservableObject {
         state: String,
         startedAt: Date = Date()
     ) -> CallRecord {
-        CallRecord(
+        var record = CallRecord(
             id: incoming.callID,
             index: 0,
             direction: "incoming",
@@ -4700,6 +4936,10 @@ final class AppModel: ObservableObject {
             endedAt: nil,
             missed: false
         )
+        record.slotIndex = incoming.slotIndex
+        record.sourceAgentID = incoming.agentID
+        record.sourceCallID = incoming.callID
+        return record
     }
 
     private func updateRemoteCallState(_ state: String) {
@@ -4712,7 +4952,7 @@ final class AppModel: ObservableObject {
     }
     private func publishWatchLifecycle(
         _ event: CallLifecycleEvent, phase: WatchCallPhase,
-        previous: CallLifecycleSnapshot
+        previous: CallLifecycleSnapshot, answeredOnPhone: Bool = false
     ) {
         if let incoming = callKit.currentIncomingPush {
             let continuesPushedCall = incoming.uuid == event.callUUID
@@ -4725,7 +4965,8 @@ final class AppModel: ObservableObject {
                 WatchCallCoordinator.shared.publish(
                     callID: incoming.callID, callUUID: incoming.uuid, aliases: aliases, phase: phase,
                     number: incoming.number, callerName: incoming.callerName,
-                    transport: currentCallTransport == .bluetooth ? "bluetooth" : "vowlan"
+                    transport: currentCallTransport == .bluetooth ? "bluetooth" : "vowlan",
+                    answeredOnPhone: answeredOnPhone
                 )
                 return
             }
@@ -4734,7 +4975,8 @@ final class AppModel: ObservableObject {
         WatchCallCoordinator.shared.publish(
             callID: event.callID, callUUID: event.callUUID, phase: phase,
             number: record?.number, callerName: record.map { contacts.displayName(for: $0.number) },
-            transport: currentCallTransport == .bluetooth ? "bluetooth" : "vowlan"
+            transport: currentCallTransport == .bluetooth ? "bluetooth" : "vowlan",
+            answeredOnPhone: answeredOnPhone
         )
     }
 
@@ -4923,7 +5165,7 @@ final class AppModel: ObservableObject {
             let state = forcedState ?? Self.lifecycleState(for: call.state)
             _ = receiveOwnedCallEvent(.init(agentID: agentID, callID: call.androidID ?? call.id,
                 state: state, transport: .vowlan, transportEpoch: localDevices.transportEpoch(for: agentID),
-                number: call.number, direction: call.direction, backendCallID: call.id, slotIndex: call.slotIndex))
+                number: call.number, direction: call.direction, backendCallID: call.id, slotIndex: call.physicalSIMSlotIndex))
             return presentedDeviceCall?.agentID == agentID && deviceCalls.active == presentedDeviceCall
         }
         let incoming = callKit.currentIncomingPush
@@ -5233,6 +5475,21 @@ enum CallKitAudioPreparationCoordinator {
 }
 
 extension AppModel: CallKitActionHandling {
+    func callKitAnswerAccepted(uuid: UUID) {
+        if let incoming = callKit.currentIncomingPush, incoming.uuid == uuid {
+            WatchCallCoordinator.shared.publish(callID: incoming.callID, callUUID: uuid,
+                phase: .connecting, number: incoming.number, callerName: incoming.callerName,
+                answeredOnPhone: true)
+            return
+        }
+        let snapshot = callLifecycleSnapshot
+        guard snapshot.callUUID == uuid, snapshot.state == .ringing,
+              let callID = snapshot.callID else { return }
+        publishWatchLifecycle(.init(callID: callID, callUUID: uuid, generation: snapshot.generation,
+            state: .connecting, source: .callKit, timestamp: Date(), traceID: nil, failure: nil),
+            phase: .connecting, previous: snapshot, answeredOnPhone: true)
+    }
+
     func callKitAnswer(uuid: UUID, origin: CallAnswerOrigin) async throws {
         if let route = deviceCallRouter.route(for: uuid) {
             audio.stopCallTone(deactivateSession: false)
@@ -5296,18 +5553,60 @@ extension AppModel: CallKitActionHandling {
         let intentID = callKit.currentSystemCallUUID ?? directDialIntentID ?? UUID()
         guard outgoingIntentGate.claim(intentID) else { throw DeviceCallRoutingError.busy }
         defer { outgoingIntentGate.finish(intentID) }
+        let requestedCallbackLine = outgoingLineOverrides.removeValue(forKey: intentID)
+        // Recheck before selecting a route or submitting any command: the device
+        // or roster may have changed since the history row was tapped.
+        let callbackLine = requestedCallbackLine.flatMap { line -> RecentCallDialTarget? in
+            guard PairedAndroidDeviceStore.permits(line.agentID),
+                  pairedDeviceRecords.contains(where: { $0.id == line.agentID }),
+                  line.permits(agentID: line.agentID, slots: simSlots(for: line.agentID)) else { return nil }
+            return line
+        }
+        let boundAtStart = callbackLine?.agentID ?? boundAgentID
+        func rememberOutgoingTarget(_ agent: String, account: String? = nil) {
+            guard PairedAndroidDeviceStore.permits(agent),
+                  pairedDeviceRecords.contains(where: { $0.id == agent }) else { return }
+            let matches = simSlots(for: agent).filter { $0.id == account }
+            let index = matches.count == 1 ? matches.first?.slotIndex : nil
+            callKit.bindOutgoingHistory(systemUUID: intentID, agentID: agent, slotIndex: index)
+        }
+        if let boundAtStart { rememberOutgoingTarget(boundAtStart) }
         guard deviceCalls.active == nil, deviceCallContext.media.owner == nil,
               deviceCallContext.admissionReservation == nil,
               !ownsLocalCallPresentation, !cloudCallOwnsPrimaryPresentation else {
             throw DeviceCallRoutingError.busy
         }
-        let boundAtStart = boundAgentID
+        func simAccount(for agent: String) throws -> String? {
+            rememberOutgoingTarget(agent)
+            if let callbackLine {
+                guard PairedAndroidDeviceStore.permits(agent),
+                      pairedDeviceRecords.contains(where: { $0.id == agent }) else { throw RecentCallDialError.missingDevice }
+                guard callbackLine.permits(agentID: agent, slots: simSlots(for: agent)) else { throw RecentCallDialError.missingSIM }
+                rememberOutgoingTarget(agent, account: callbackLine.simAccount)
+                return callbackLine.simAccount
+            }
+            let account = try simSelection(for: agent, slots: simSlots(for: agent)).commandAccount()
+            rememberOutgoingTarget(agent, account: account)
+            return account
+        }
         let cloudSIMAgent = cloudDialTarget(bound: boundAtStart)?.agentID
-        let cloudSIMAccount = cloudSIMAgent.flatMap { selectedSIMSlotID(for: $0) }
+        let cloudSIMSelection = cloudSIMAgent.map { agent in
+            simSelection(for: agent, slots: simSlots(for: agent))
+        }
+        func cloudAccount(for agent: String) throws -> String? {
+            if callbackLine != nil { return try simAccount(for: agent) }
+            rememberOutgoingTarget(agent)
+            let selection = (agent == cloudSIMAgent ? cloudSIMSelection : nil)
+                ?? simSelection(for: agent, slots: simSlots(for: agent))
+            let account = try selection.commandAccount()
+            rememberOutgoingTarget(agent, account: account)
+            return account
+        }
         let attempt = intentID
         outgoingAttemptID = attempt
         let submittedInput = numberInput
         var routedCallUUID: UUID?
+        var submittedCloudSlotIndex: Int?
         // Consume only the accepted dial's unchanged draft. A CallKit request
         // being queued is not success, and edits made during an await must survive.
         func consumeDialedInput() {
@@ -5346,7 +5645,7 @@ extension AppModel: CallKitActionHandling {
                         deviceCallRouter.systemUUID = { uuid }
                         routedCallUUID = uuid
                         let route = try await deviceCallRouter.dial(agentID: target, number: number,
-                            mode: selectedMode, simAccount: selectedSIMSlotID(for: target), operationID: attempt.uuidString.lowercased())
+                            mode: selectedMode, simAccount: try simAccount(for: target), operationID: attempt.uuidString.lowercased())
                         if deviceCalls.active == route.key { presentOwnedCall(route.key, state: deviceCalls.latestEvent(for: route.key)?.state ?? .connecting) }
                         consumeDialedInput()
                         startEarlyMediaIfEligible()
@@ -5359,12 +5658,17 @@ extension AppModel: CallKitActionHandling {
             // selected only before dialing, never after an uncertain local reply.
             let vowlanRoute: (AirSIMAPI, PCMRoute)? = nil
             guard outgoingAttemptID == attempt, !Task.isCancelled else { return }
+            let legacyBluetoothReady = boundBluetoothReady
+                && (callbackLine == nil || voble.authenticatedIdentity == callbackLine?.agentID)
             if selectedMode == .bluetooth
-                || (selectedMode == .automatic && vowlanRoute == nil && boundBluetoothReady) {
-                guard boundBluetoothReady else { throw VoBLECentralError.notReady }
+                || (selectedMode == .automatic && vowlanRoute == nil && legacyBluetoothReady) {
+                guard legacyBluetoothReady else { throw VoBLECentralError.notReady }
                 let legacyTarget = boundAtStart ?? voble.authenticatedIdentity
+                if let callbackLine, voble.authenticatedIdentity != callbackLine.agentID {
+                    throw DeviceCallRoutingError.unavailable
+                }
                 let identity = try await vobleCalls.startOutgoing(
-                    number: number, operationID: attempt.uuidString.lowercased(), simAccount: legacyTarget.flatMap { selectedSIMSlotID(for: $0) })
+                    number: number, operationID: attempt.uuidString.lowercased(), simAccount: try legacyTarget.flatMap { try simAccount(for: $0) })
                 currentCallTransport = .bluetooth
                 lockedCallTransport = LockedCallTransport(
                     transport: .bluetooth, generation: identity.generation)
@@ -5388,8 +5692,10 @@ extension AppModel: CallKitActionHandling {
                 // A bound/last-known Agent is enough to attempt dialing. Do not
                 // make the command wait for a fresh /devices/status observation.
                 if let target = self.cloudDialTarget(bound: boundAtStart) {
+                    let account = try cloudAccount(for: target.agentID)
+                    submittedCloudSlotIndex = self.simSlots(for: target.agentID).first { $0.id == account }?.slotIndex
                     CloudAgentTargetStore.remember(target.agentID)
-                    return try await self.startCloudDial(number: number, target: target, operationID: attempt, simAccount: target.agentID == cloudSIMAgent ? cloudSIMAccount : nil)
+                    return try await self.startCloudDial(number: number, target: target, operationID: attempt, simAccount: account)
                 }
                 let queryGeneration = self.cloudStatusRefreshGeneration
                 let status: CloudAgentStatus
@@ -5415,8 +5721,10 @@ extension AppModel: CallKitActionHandling {
                                              requireOnline: false)) else {
                     throw CloudAgentRoutingError.unavailable
                 }
+                let account = try cloudAccount(for: target.agentID)
+                submittedCloudSlotIndex = self.simSlots(for: target.agentID).first { $0.id == account }?.slotIndex
                 CloudAgentTargetStore.remember(target.agentID)
-                return try await self.startCloudDial(number: number, target: target, operationID: attempt, simAccount: target.agentID == cloudSIMAgent ? cloudSIMAccount : nil)
+                return try await self.startCloudDial(number: number, target: target, operationID: attempt, simAccount: account)
             }
 
             switch routeResult {
@@ -5436,6 +5744,7 @@ extension AppModel: CallKitActionHandling {
                     IPhoneCloudCallSession.shared.endUnadoptedOutgoing(outgoing)
                     return
                 }
+                callKit.bindCloudHistory(outgoing, systemUUID: intentID, slotIndex: submittedCloudSlotIndex)
                 try await IPhoneCloudCallSession.shared.answer(outgoing)
                 guard outgoingAttemptID == attempt, !Task.isCancelled,
                       !callLifecycleStore.suppressesPresentation(callID: outgoing.callID) else {
@@ -5485,11 +5794,9 @@ extension AppModel: CallKitActionHandling {
         callAnswerInFlight = true
         defer { callAnswerInFlight = false }
         let selectedMode = ConnectionModePreference.selected()
-        if currentCallTransport == .cloud || (selectedMode != .bluetooth &&
-            (IPhoneCloudCallSession.shared.answered || IPhoneCloudCallSession.shared.isPrepared)) {
-            currentCallTransport = .cloud
-            updateRemoteCallState("active")
+        if restoreAcceptedCloudCall() {
             callPresentationSurface = origin == .app ? .app : .system
+            await startCallAudioIfReady()
             return
         }
         if let key = presentedDeviceCall, let route = deviceCallRouter.route(for: key),
@@ -5537,22 +5844,18 @@ extension AppModel: CallKitActionHandling {
                 try await answerBluetoothPush(pushedCall, origin: origin, isCurrent: isCurrent)
                 return
             }
-            // Do not probe VoWLAN from an explicit cloud answer. A local probe
-            // timeout used to consume the answer path before any cloud request.
-            // A call from a cloud-only Agent (voip.ms) never has a local route: waiting
-            // for one held the caller ~10 s, and a reachable K40 could be picked instead.
-            let waitsForLocal = IncomingAnswerRoutePolicy.waitsForLocalRoute(
-                mode: selectedMode, cloudOnlyAgent: cloudOnlyCall)
-            var vowlanRoute: (AirSIMAPI, PCMRoute)? =
-                waitsForLocal ? await readyVoWLANRoute(waitForProbe: false) : nil
-            // APNs normally carries a cloud media URL. That must not make the
-            // CallKit answer skip VoWLAN discovery: answering from the system
-            // UI can happen before Bonjour/Tailscale has restored the route,
-            // while the in-app answer button is pressed later. Wait for the
-            // local route in every non-cloud mode before choosing media.
-            if vowlanRoute == nil, waitsForLocal {
-                vowlanRoute = await waitForLocalIncomingRoute()
-            }
+            // Cold launch has no standby discovery. Automatic mode can use the
+            // authenticated push media immediately; local-only modes still wait.
+            // Fork: a call from a cloud-only Agent (voip.ms) never has a local route, whatever
+            // the mode: waiting for one held the caller ~10 s and could pick a reachable K40.
+            let routeSelectionStartedAt = Date()
+            let vowlanRoute: (AirSIMAPI, PCMRoute)? = cloudOnlyCall ? nil : await IncomingAnswerRouteResolver.localRoute(
+                mode: selectedMode,
+                cloudMediaAvailable: pushedCall?.authenticatedMediaURL != nil,
+                cloudMediaEnabled: cloudMediaEnabled,
+                readyLocal: { await self.readyVoWLANRoute(waitForProbe: false) },
+                waitLocal: { await self.waitForLocalIncomingRoute() }
+            )
             guard isCurrent() else { throw CancellationError() }
             // A cloud-only line is answered over the Relay whatever the local preference is.
             let transport = CallTransportPolicy.preferred(
@@ -5561,6 +5864,17 @@ extension AppModel: CallKitActionHandling {
                 cloudMediaAvailable: pushedCall?.authenticatedMediaURL != nil,
                 cloudMediaEnabled: cloudMediaEnabled
             )
+            let routeSelectionMilliseconds = Int(Date().timeIntervalSince(routeSelectionStartedAt) * 1000)
+            Task {
+                await AgentVerboseTraceRecorder.shared.recordEvent(
+                    source: "ios", category: "call", phase: "answer_route_selected",
+                    title: "来电接听路线已选择",
+                    fields: ["mode": selectedMode.rawValue,
+                             "transport": transport.map { String(describing: $0) } ?? "unavailable",
+                             "elapsed_ms": String(routeSelectionMilliseconds),
+                             "call_uuid": answeringCall.callUUID?.uuidString ?? "",
+                             "generation": String(answeringCall.generation)])
+            }
             switch transport {
             case .vowlan:
                 guard let (vowlanAPI, pcmRoute) = vowlanRoute else {
@@ -5616,14 +5930,17 @@ extension AppModel: CallKitActionHandling {
                 currentCallTransport = .bluetooth
             case .cloud:
                 guard let pushedCall else { throw CallKitBridgeError.noReachableTransport }
-                try await IPhoneCloudCallSession.shared.answer(pushedCall)
-                guard isCurrent() else { throw CancellationError() }
+                // Reserve the selected route before suspending: foreground discovery
+                // must not adopt a local ringing route while cloud answer is in flight.
                 currentLocalAPI = nil
                 currentPCMRoute = nil
                 currentCallTransport = .cloud
                 lockedCallTransport = LockedCallTransport(
                     transport: .cloud, generation: callLifecycleSnapshot.generation
                 )
+                try await IPhoneCloudCallSession.shared.answer(pushedCall)
+                guard isCurrent() else { throw CancellationError() }
+                restoreAcceptedCloudCall()
                 await startCallAudioIfReady()
             case nil:
                 if !cloudMediaEnabled,
@@ -5872,6 +6189,7 @@ extension AppModel: CallKitActionHandling {
     }
 
     func callKitCallDidEnd() {
+        if let uuid = callKit.currentSystemCallUUID { outgoingLineOverrides.removeValue(forKey: uuid) }
         audio.stopCallTone(deactivateSession: false)
         // Watch has taken this exact call's PCM, not a different default phone.
         // Keep source ownership for B-call reminders and scoped Watch end actions.

@@ -16,7 +16,10 @@ final class PrivilegedBridgeProtocol {
     static final int TRANSACTION_RESOLVE_SMS_SUBSCRIPTION = 9;
     static final int TRANSACTION_SMS_PREFLIGHT = 10;
     static final int TRANSACTION_SEND_SMS_CONFIRMED = 11;
-    static final int TRANSACTION_RESTORE_REMOTE_SCREEN_OFF = 12;
+    static final int TRANSACTION_RENEW_ISOLATION_LEASE = 12;
+    static final int TRANSACTION_RESOLVE_SIM_METADATA = 13;
+    // Fork (screen-off port): kept clear of upstream's sequential codes, which reused 12.
+    static final int TRANSACTION_RESTORE_REMOTE_SCREEN_OFF = 101;
     static final int STREAM_VOICE_CALL = 0;
     /** Transport tag appended to TRANSACTION_SET_LOCAL_OUTPUT_MUTED. */
     static final String TRANSPORT_VOWLAN = "vowlan";

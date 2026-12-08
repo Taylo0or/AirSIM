@@ -244,6 +244,7 @@ final class SMSNavigationUITests: XCTestCase {
         XCTAssertTrue(selector.label.contains("SIM 1"))
         app.buttons["取消"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch.tap()
+        app.buttons["sms.conversationInfo"].tap()
         XCTAssertTrue(selector.waitForExistence(timeout: 5))
         selector.tap()
         app.buttons["SIM 1"].tap()
@@ -284,6 +285,86 @@ final class SMSNavigationUITests: XCTestCase {
     }
 
     @MainActor
+    func testThreadBackWithKeyboardAndEdgeOverlays() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-airsim.appearance", "dark"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_MESSAGES_DESIGN"] = "1"
+        app.launchEnvironment["AIRSIM_UI_SMS_EDGES"] = "1"
+        app.launchEnvironment["AIRSIM_UI_INBOX_EDGES"] = "1"
+        app.launch()
+        defer { app.terminate() }
+        for attempt in 0..<3 {
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "10010")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            let rowY = row.frame.minY
+            if attempt == 0 {
+                XCTAssertEqual(app.searchFields.count, 1)
+                XCTAssertTrue(app.descendants(matching: .any)["smsConversation.unread.10010"].firstMatch.exists)
+            }
+            row.tap()
+            let back = app.navigationBars.buttons.element(boundBy: 0)
+            XCTAssertTrue(back.waitForExistence(timeout: 5))
+            XCTAssertTrue(back.isHittable, "Blur layers must not intercept navigation")
+            let header = app.buttons["sms.conversationInfo"]
+            XCTAssertTrue(header.isHittable, "The full-size number below the avatar must open conversation info")
+            XCTAssertGreaterThanOrEqual(header.frame.height, 30)
+            XCTAssertFalse(app.tabBars.buttons["短信"].isHittable, "Conversation chrome must cover the tabs")
+            if attempt == 0 {
+                let timeline = app.collectionViews["sms.timeline"]
+                timeline.swipeDown(velocity: .slow)
+                XCTAssertLessThanOrEqual(timeline.frame.minY, app.frame.minY + 1,
+                    "Content must extend under the navigation/status bars, not start at a hard seam")
+                XCTAssertGreaterThanOrEqual(timeline.frame.maxY, app.frame.maxY - 1,
+                    "Content must extend through the bottom container safe area")
+                let image = XCTAttachment(screenshot: app.screenshot())
+                image.name = "sms-top-bottom-blur"; image.lifetime = .keepAlways; add(image)
+            } else if attempt == 1 {
+                let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch
+                reply.tap()
+                reply.typeText("draft only")
+                XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            }
+            if attempt == 0 {
+                let timeline = app.collectionViews["sms.timeline"]
+                let edge = timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch
+                let composerFrame = reply.frame
+                // A slow short drag must cancel; a longer drag must complete.
+                edge.press(forDuration: 0.05,
+                    thenDragTo: timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.14, dy: 0.5)),
+                    withVelocity: .slow, thenHoldForDuration: 1.5)
+                XCTAssertTrue(app.buttons["sms.conversationInfo"].exists)
+                XCTAssertTrue(reply.isHittable)
+                XCTAssertEqual(reply.frame.minY, composerFrame.minY, accuracy: 2,
+                    "Cancelling the return must restore the composer's position")
+                XCTAssertFalse(app.tabBars.buttons["短信"].isHittable, "Cancelling a return must hide the tabs again")
+                edge.press(forDuration: 0.05,
+                    thenDragTo: timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)),
+                    withVelocity: .slow, thenHoldForDuration: 1.5)
+            } else {
+                back.tap()
+            }
+            XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["sms.conversationInfo"].exists)
+            XCTAssertTrue(app.tabBars.buttons["短信"].isHittable, "The tabs must return with the list")
+            XCTAssertTrue(app.buttons["sms-list-actions"].isHittable)
+            if attempt == 0 {
+                XCTAssertEqual(row.frame.minY, rowY, accuracy: 2, "Returning must preserve the selected row's vertical position")
+                XCTAssertFalse(app.descendants(matching: .any)["smsConversation.unread.10010"].firstMatch.exists)
+            }
+        }
+        // Scroll content beneath the actual native navigation buttons. This
+        // attachment catches a hard toolbar seam that top-of-list shots miss.
+        app.collectionViews.firstMatch.swipeUp(velocity: .slow)
+        XCTAssertTrue(app.buttons["sms-list-actions"].isHittable)
+        let inbox = XCTAttachment(screenshot: app.screenshot())
+        inbox.name = "sms-inbox-soft-top-edge"; inbox.lifetime = .keepAlways; add(inbox)
+    }
+
+    @MainActor
     func testConversationReopensAfterSwitchingTabsAndReturning() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -305,11 +386,12 @@ final class SMSNavigationUITests: XCTestCase {
             let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 5))
             row.tap()
-            let navigation = app.navigationBars["sms-navigation-fixture"]
-            XCTAssertTrue(navigation.waitForExistence(timeout: 5))
+            // Upstream 0.9.8.28 replaced the title with a tappable conversation header.
+            let header = app.buttons["sms.conversationInfo"]
+            XCTAssertTrue(header.waitForExistence(timeout: 5))
             XCTAssertFalse(app.shell("我的").exists && app.shell("我的").isHittable, "a conversation covers the tab bar")
             let systemBack = app.buttons["BackButton"]
-            if systemBack.exists { systemBack.tap() } else { navigation.buttons.firstMatch.tap() }
+            if systemBack.exists { systemBack.tap() } else { app.navigationBars.buttons.element(boundBy: 0).tap() }
             XCTAssertTrue(compose.waitForExistence(timeout: 5))
             XCTAssertTrue(app.shell("短信").isHittable)
         }
@@ -770,5 +852,80 @@ final class SettingsJourneyUITests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         testLargeTypeCategoryNavigationAndScreenshots()
+    }
+}
+
+
+final class CallSMSMultitaskingUITests: XCTestCase {
+    @MainActor private func launchCall(openNotification: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchEnvironment["AIRSIM_UI_FIXTURE"] = "sms-navigation"
+        app.launchEnvironment["AIRSIM_UI_CALL"] = "active"
+        if openNotification { app.launchEnvironment["AIRSIM_UI_SMS_NOTIFICATION"] = "1" }
+        app.launch()
+        // A previous unit-test host may have requested notification permission.
+        // Handle that simulator-only system prompt before asserting hit targets.
+        let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        if alert.waitForExistence(timeout: 1),
+           alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "AirSIM")).firstMatch.exists,
+           alert.buttons["允许"].exists {
+            alert.buttons["允许"].tap()
+        }
+        return app
+    }
+
+    @MainActor func testMinimizeAllowsSwitchingTabsAndRestoringCall() {
+        let app = launchCall()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["call.minimize"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.tabBars.buttons["短信"].isHittable)
+        app.buttons["call.minimize"].tap()
+        XCTAssertTrue(app.buttons["call.return"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["联系人"].tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
+        app.tabBars.buttons["短信"].tap()
+        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["挂断"].isHittable)
+    }
+
+    @MainActor func testReplyDraftAndKeyboardSurviveReturningToCall() {
+        let app = launchCall()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 10))
+        app.buttons["call.messages"].tap()
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sms-navigation-fixture")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let reply = app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        reply.tap(); reply.typeText("draft during call")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "call-sms-reply-with-keyboard"; screenshot.lifetime = .keepAlways; add(screenshot)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["挂断"].isHittable)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        app.buttons["call.messages"].tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertEqual(reply.value as? String, "draft during call")
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        // Draft only: do not send an SMS or initiate a call from this fixture.
+    }
+
+    @MainActor func testSMSNotificationOpensConversationUnderOngoingCall() {
+        let app = launchCall(openNotification: true)
+        defer { app.terminate() }
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "sms.reply").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["call.return"].isHittable)
+        XCTAssertFalse(app.buttons["call.minimize"].exists)
+        app.buttons["call.return"].tap()
+        XCTAssertTrue(app.buttons["call.minimize"].waitForExistence(timeout: 5))
     }
 }

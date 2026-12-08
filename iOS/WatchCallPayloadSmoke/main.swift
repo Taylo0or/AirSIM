@@ -306,4 +306,81 @@ do {
         status: { reads += 1; return reads >= 4 ? "ended" : "active" }, pause: {})
     check(delayed && sends == 2, "Delayed carrier hangup retries only the same scoped request")
 }
+do {
+    let now = Date()
+    let uuid = UUID()
+    let call = try WatchVoIPCall(userInfo: [
+        "event": "incoming_call", "call_id": "answer-a", "call_uuid": uuid.uuidString,
+        "number": "10086", "generation": 4,
+        "expires_at": ISO8601DateFormatter().string(from: now.addingTimeInterval(45))
+    ], now: now)
+    let refusal: [String: Any] = ["status": "answer_unavailable", "call_id": "answer-a",
+        "call_uuid": uuid.uuidString, "generation": 4]
+    check(WatchReliabilityPolicy.matchesAnswerFailure(refusal, call: call), "Matching refusal is scoped to this answer")
+    for field in ["call_id", "call_uuid", "generation"] {
+        var missing = refusal; missing.removeValue(forKey: field)
+        check(!WatchReliabilityPolicy.matchesAnswerFailure(missing, call: call), "Missing \(field) cannot fail an answer")
+        var stale = refusal
+        stale[field] = field == "generation" ? 3 : "other-call"
+        check(!WatchReliabilityPolicy.matchesAnswerFailure(stale, call: call), "Stale \(field) cannot fail an answer")
+    }
+    var unrelated = refusal; unrelated["action"] = "end"
+    check(!WatchReliabilityPolicy.matchesAnswerFailure(unrelated, call: call), "Other command error must not fail answer")
+    unrelated["action"] = "answer"
+    check(WatchReliabilityPolicy.matchesAnswerFailure(unrelated, call: call), "Explicit answer identity accepted")
+    check(WatchReliabilityPolicy.mediaFailure("answer_unavailable", phase: .incoming)?.error.contains("音频桥") == true,
+          "A refused incoming answer gets a generic device hint")
+    check(WatchReliabilityPolicy.mediaFailure("answer_unavailable", phase: .active) == nil,
+          "Late refusal must not hang up an active Watch call")
+    check(WatchReliabilityPolicy.mediaFailure("local_failed", phase: .active) != nil,
+          "Existing local media failure handling is retained")
+    check(WatchReliabilityPolicy.mediaFailure("active", phase: .incoming) == nil, "Successful status is not a failure")
+} catch { fatalError("Watch answer refusal fixture failed: \(error)") }
+do {
+    let uuid = UUID(), secondUUID = UUID(), now = Date()
+    func payload(_ phase: WatchCallPhase, accepted: Bool = false, id: UUID? = nil, time: Double = 0) -> WatchCallPayload {
+        .init(callID: "same-backend-id", callUUID: id ?? uuid, phase: phase, number: nil,
+              callerName: nil, updatedAt: now.addingTimeInterval(time), answeredOnPhone: accepted)
+    }
+    var tracker = WatchPhoneAnswerTracker()
+    let accepted = tracker.applying(to: payload(.connecting, accepted: true))
+    check(WatchCallPayload(dictionary: accepted.dictionary)?.answeredOnPhone == true, "Phone acceptance wire round-trip")
+    check(WatchCallPayload(dictionary: payload(.incoming).dictionary)?.answeredOnPhone == false, "Old wire defaults false")
+    let latest = tracker.applying(to: payload(.connecting, time: 2))
+    check(latest.answeredOnPhone, "Later ordinary snapshot retains accepted fact for WC reconnect")
+    let reordered = tracker.applying(to: payload(.incoming, time: -2))
+    check(reordered.phase == .connecting && reordered.answeredOnPhone, "Late ring snapshot cannot restore ringing")
+    check(reordered.updatedAt.timeIntervalSince(latest.updatedAt) >= 0, "Accepted snapshot timestamp cannot go backwards")
+    check(!tracker.applying(to: payload(.incoming, id: secondUUID)).answeredOnPhone, "Reused backend ID must not stop another call")
+    let laterOrdinary = payload(.connecting, time: 2)
+    check(WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: laterOrdinary), "Late accepted event survives earlier ordinary arrival")
+    check(!WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: payload(.incoming, id: secondUUID)), "Late accepted event cannot touch another UUID")
+    check(!WatchCallMirrorPolicy.acceptsDelayedPhoneAnswer(accepted, current: payload(.ended)), "Late accepted event cannot revive terminal")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: false, answering: false) == .answeredElsewhere, "Accepted phone answer immediately retires Watch ringing")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: false, answering: true) == nil, "Watch's own answer in progress wins")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: latest, outgoing: false, answered: true, answering: false) == nil, "Active Watch audio retained")
+    check(WatchReliabilityPolicy.ringingResolution(mirror: payload(.connecting), outgoing: false, answered: false, answering: false) == nil, "Ordinary connecting is not acceptance")
+    check(WatchCallMirrorPolicy.acceptsPhoneOwnedProgress(payload(.active, time: 3), current: latest), "Phone active can update accepted display after tombstoning")
+    let terminal = tracker.terminal(uuid: uuid)!
+    check(terminal.phase == .ended, "Cold/foreground handoff reset emits same UUID terminal")
+    _ = tracker.applying(to: terminal)
+    check(tracker.terminal(uuid: uuid) == nil, "Terminal clears accepted memory")
+    check(!tracker.applying(to: payload(.connecting, id: secondUUID)).answeredOnPhone, "Next call remains independent")
+}
+// Rejection before answer must be remembered, including late delivery and ID reuse.
+do {
+    var tracker = WatchPhoneAnswerTracker()
+    let uuid = UUID(), next = UUID()
+    let call = WatchCallPayload(callID: "reuse", callUUID: uuid, phase: .incoming,
+        number: nil, callerName: nil, updatedAt: Date())
+    _ = tracker.applying(to: call)
+    check(tracker.terminal(uuid: uuid) == nil, "Generic reset does not end an unanswered/Watch-owned call")
+    let end = tracker.terminal(uuid: uuid, includingUnanswered: true)!
+    check(end.callUUID == uuid && end.phase == .ended, "Explicit phone hangup stops an unanswered Watch")
+    _ = tracker.applying(to: end)
+    check(tracker.applying(to: call).phase == .ended, "Delayed incoming cannot resurrect ended UUID")
+    let replacement = WatchCallPayload(callID: "reuse", callUUID: next, phase: .incoming,
+        number: nil, callerName: nil, updatedAt: Date())
+    check(tracker.applying(to: replacement).phase == .incoming, "Backend ID reuse is a new call")
+}
 print("Watch reliability checks passed: \(assertionCount) assertions")

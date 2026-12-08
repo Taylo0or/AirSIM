@@ -7,7 +7,149 @@ import Contacts
 import Network
 import SwiftUI
 import WidgetKit
+import Intents
 @testable import AirSIM
+
+final class SystemCallingIntentTests: XCTestCase {
+    private func person(_ value: String, type: INPersonHandleType = .phoneNumber) -> INPerson {
+        INPerson(personHandle: INPersonHandle(value: value, type: type), nameComponents: nil,
+                 displayName: "Test contact", image: nil, contactIdentifier: "contact-with-many-numbers",
+                 customIdentifier: "do-not-dial-this-id")
+    }
+
+    private func intent(_ contacts: [INPerson]? = nil, record: INCallRecord? = nil,
+                        capability: INCallCapability = .audioCall,
+                        destination: INCallDestinationType = .normal) -> INStartCallIntent {
+        INStartCallIntent(callRecordFilter: nil, callRecordToCallBack: record, audioRoute: .unknown,
+                          destinationType: destination, contacts: contacts, callCapability: capability)
+    }
+
+    func testSystemContactUsesSelectedHandleAndPreservesCountryCode() throws {
+        let call = intent([person("+1 (202) 555-0101")])
+        let activity = CallingActivityFixture(activityType: SystemCallingIntent.startCallActivity)
+        activity.testInteraction = INInteraction(intent: call, response: nil)
+        XCTAssertEqual(try SystemCallingIntent.number(from: activity), "+12025550101")
+    }
+
+    func testLegacyRecentsAudioIntentIsAccepted() throws {
+        let call = INStartAudioCallIntent(destinationType: .normal, contacts: [person("202 555 0102")])
+        let activity = CallingActivityFixture(activityType: SystemCallingIntent.startAudioCallActivity)
+        activity.testInteraction = INInteraction(intent: call, response: nil)
+        XCTAssertEqual(try SystemCallingIntent.number(from: activity), "2025550102")
+    }
+
+    func testGenericNumericHandleFromCallKitIsAcceptedWithoutAddingCountryCode() throws {
+        XCTAssertEqual(try SystemCallingIntent.number(from:
+            intent([person("010-5555-0101", type: .unknown)], capability: .unknown)), "01055550101")
+    }
+
+    func testCallRecordParticipantsSupportSystemCallback() throws {
+        let record = INCallRecord(__identifier: "history-id", dateCreated: Date(),
+                                  callRecordType: .missed, callCapability: .audioCall,
+                                  callDuration: nil, unseen: true, participants: [person("2025550101")],
+                                  numberOfCalls: 1, isCallerIdBlocked: false)
+        XCTAssertEqual(try SystemCallingIntent.number(from: intent(record: record, destination: .callBack)), "2025550101")
+        // A selected phone label takes precedence over any attached old record.
+        XCTAssertEqual(try SystemCallingIntent.number(from:
+            intent([person("2025550102")], record: record)), "2025550102")
+    }
+
+    func testMissingNumberNeverFallsBackToIdentifierOrOldDialPad() {
+        let record = INCallRecord(identifier: "2025550199", callRecordType: .missed, callCapability: .audioCall)
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: intent(record: record)))
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: intent([])))
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: intent([person("")])))
+    }
+
+    func testAmbiguousAndInvalidSelectedContactsDoNotFallBackToRecord() {
+        let record = INCallRecord(__identifier: "history-id", dateCreated: Date(),
+                                  callRecordType: .missed, callCapability: .audioCall,
+                                  callDuration: nil, unseen: true, participants: [person("2025550101")],
+                                  numberOfCalls: 1, isCallerIdBlocked: false)
+        XCTAssertThrowsError(try SystemCallingIntent.number(from:
+            intent([person("2025550101"), person("2025550102")], record: record)))
+        XCTAssertThrowsError(try SystemCallingIntent.number(from:
+            intent([person("unknown")], record: record)))
+        XCTAssertThrowsError(try SystemCallingIntent.number(from:
+            intent([person("2025550101", type: .emailAddress)])))
+    }
+
+    func testAnonymousCallRecordWithoutNumberCannotBeRedialed() {
+        let record = INCallRecord(__identifier: "history-id", dateCreated: Date(),
+                                  callRecordType: .missed, callCapability: .audioCall,
+                                  callDuration: nil, unseen: true, participants: nil,
+                                  numberOfCalls: 1, isCallerIdBlocked: true)
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: intent(record: record, destination: .callBack)))
+    }
+
+    func testUnsupportedVideoAndSpecialDestinationsAreRejected() {
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: intent([person("2025550101")], capability: .videoCall)))
+        for destination: INCallDestinationType in [.emergency, .voicemail] {
+            XCTAssertThrowsError(try SystemCallingIntent.number(from: intent([person("2025550101")], destination: destination)))
+        }
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: INSendMessageIntent()))
+    }
+
+    func testUnrelatedOrIncompleteActivitiesAreRejected() {
+        let activity = CallingActivityFixture(activityType: NSUserActivityTypeBrowsingWeb)
+        activity.testInteraction = INInteraction(intent: intent([person("2025550101")]), response: nil)
+        XCTAssertThrowsError(try SystemCallingIntent.number(from: activity))
+        XCTAssertThrowsError(try SystemCallingIntent.number(from:
+            NSUserActivity(activityType: SystemCallingIntent.startCallActivity)))
+    }
+
+    func testPhoneFormattingIsRemovedWithoutDroppingDialInstructions() {
+        XCTAssertEqual(SystemCallingIntent.normalizedNumber("+1\u{00a0}(202)\u{202f}555.0101"), "+12025550101")
+        XCTAssertEqual(SystemCallingIntent.normalizedNumber("10010"), "10010")
+        XCTAssertEqual(SystemCallingIntent.normalizedNumber("*123#"), "*123#")
+        for value in ["", " ", "+", "12+3", "sip:2025550101@example.com", "2025550101;123",
+                      "2025550101,123", "2025550101 ext 12", "2025550101\nATD123", String(repeating: "1", count: 83)] {
+            XCTAssertNil(SystemCallingIntent.normalizedNumber(value), value)
+        }
+    }
+
+    func testDefaultCallingURLAndMessagingRoutesRemainDistinct() throws {
+        let url = try XCTUnwrap(URL(string: "tel:%2B1%20(202)%20555-0101"))
+        guard case .call(let value) = SystemCommunicationURL.destination(for: url) else {
+            return XCTFail("Default calling URL must reach the call handoff")
+        }
+        XCTAssertEqual(SystemCallingIntent.normalizedNumber(value), "+12025550101")
+        XCTAssertEqual(SystemCommunicationURL.destination(for: URL(string: "im:2025550101")!), .message("2025550101"))
+    }
+
+    func testHostRegistersBothSystemCallingActivities() {
+        let types = Bundle.main.object(forInfoDictionaryKey: "NSUserActivityTypes") as? [String] ?? []
+        XCTAssertTrue(types.contains(SystemCallingIntent.startCallActivity))
+        XCTAssertTrue(types.contains(SystemCallingIntent.startAudioCallActivity))
+        XCTAssertFalse(types.contains("INStartVideoCallIntent"))
+    }
+
+    @MainActor
+    func testResolvedSystemNumberUsesExistingCallKitTransactionAndRejectsSecondCall() async throws {
+        let number = try SystemCallingIntent.number(from: intent([person("+1 (202) 555-0101")]))
+        let controller = CallKitController(observesSystemCallbacks: false)
+        controller.setEnabled(true)
+        var submittedNumbers: [String] = []
+        try await controller.startOutgoingCall(number: number, systemStart: { action in
+            submittedNumbers.append(action.handle.value)
+            XCTAssertEqual(action.handle.type, .phoneNumber)
+        })
+        do {
+            try await controller.startOutgoingCall(number: "2025550102", systemStart: { action in
+                submittedNumbers.append(action.handle.value)
+            })
+            XCTFail("A second handoff must not replace the pending call")
+        } catch CallKitBridgeError.callInProgress {
+            // Expected: the existing transaction guard owns the call.
+        }
+        XCTAssertEqual(submittedNumbers, ["+12025550101"])
+    }
+}
+
+private final class CallingActivityFixture: NSUserActivity {
+    var testInteraction: INInteraction?
+    override var interaction: INInteraction? { testInteraction }
+}
 
 final class PhoneNavigationPolicyTests: XCTestCase {
     func testMessageSearchMatchesContactNumberAndOlderBody() {
@@ -30,6 +172,203 @@ final class PhoneNavigationPolicyTests: XCTestCase {
 final class LiveActivityReconciliationTests: XCTestCase {
     private typealias State = AirSIMCallActivityAttributes.ContentState
 
+    func testShortcutVisibilityUsesSettingsPreferenceAndDoesNotEndCall() async throws {
+        let defaults = UserDefaults.standard
+        let key = LiveActivityVisibilityPreference.key
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            callKitController: CallKitController(observesSystemCallbacks: false),
+            liveActivityController: controller)
+        defer { model.stop() }
+        model.callKit.setEnabled(false)
+        let call = IncomingVoIPCall(bluetoothCallID: "shortcut-call", uuid: UUID(), generation: 1,
+            number: nil, agentID: "shortcut-phone")
+        model.callKitDidReceiveIncoming(call)
+        let selection = AndroidAgentBindingPreference.selected()
+        let lifecycle = model.callLifecycleSnapshot
+        await model.setLiveActivityFromShortcut(true)
+        await publish(controller, online: true)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertFalse(store.values.isEmpty)
+        await model.setLiveActivityFromShortcut(false)
+        XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertTrue(store.values.isEmpty, "Shortcut must await activity termination")
+        await publish(controller, online: true)
+        XCTAssertTrue(store.values.isEmpty, "Polling must not recreate a disabled island")
+        XCTAssertEqual(model.callLifecycleSnapshot.callUUID, lifecycle.callUUID)
+        XCTAssertEqual(model.callLifecycleSnapshot.state, lifecycle.state)
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), selection)
+        await model.setLiveActivityFromShortcut(true)
+        await publish(controller, online: true)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
+        XCTAssertEqual(store.values.count, 1)
+    }
+
+    func testAgentSelectionWaitsForQueuedActivityWriteBeforeIntentCompletes() async throws {
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        await publish(controller, online: true)
+        let oldStarted = expectation(description: "previous activity write suspended")
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = {
+            await withCheckedContinuation { resume = $0; oldStarted.fulfill() }
+        }
+        let old = Task { await self.publish(controller, online: false) }
+        await fulfillment(of: [oldStarted], timeout: 2)
+        let previousHandler = LiveActivityActionBridge.agentSelectionHandler
+        defer { LiveActivityActionBridge.agentSelectionHandler = previousHandler }
+        let agent = AndroidAgentPresentation(id: "selected-B", deviceName: "Phone B", phoneNumber: nil,
+            agentKind: nil, cloudOnline: false, vowlanOnline: false, bluetoothOnline: true, isCurrent: true)
+        let requested = expectation(description: "selection submitted")
+        LiveActivityActionBridge.agentSelectionHandler = { _ in
+            requested.fulfill()
+            await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil,
+                agent: .init(agent: agent, pairedAgentCount: 1, agents: [agent]), appIsActive: false, force: true)
+            return true
+        }
+        var completed = false
+        let selection = Task {
+            let result = await LiveActivityActionBridge.selectAgent(agent.id)
+            completed = true
+            return result
+        }
+        await fulfillment(of: [requested], timeout: 2)
+        await Task.yield()
+        XCTAssertFalse(completed, "The background intent must stay alive until the selected device reaches ActivityKit")
+        store.beforeUpdate = nil
+        resume?.resume()
+        await old.value
+        let result = await selection.value
+        XCTAssertTrue(result)
+        XCTAssertEqual(store.values.first?.state.agents?.first(where: \.isCurrent)?.id, agent.id)
+        XCTAssertEqual(store.maximumConcurrentWrites, 1)
+    }
+
+    func testIslandSelectionRevealsSavedDeviceInsteadOfShowingFirstPageFallback() async throws {
+        let defaults = UserDefaults.standard
+        let keys = ["airsim.paired-android-devices.v1", "airsim.sms-pairing-revision.v1"]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        let mode = ConnectionModePreference.selected()
+        let binding = AndroidAgentBindingPreference.selected()
+        let cloudTarget = CloudAgentTargetStore.last()
+        let previousHandler = LiveActivityActionBridge.agentSelectionHandler
+        defer {
+            for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+            ConnectionModePreference.set(mode)
+            AndroidAgentBindingPreference.set(binding)
+            if let cloudTarget { CloudAgentTargetStore.remember(cloudTarget) }
+            else { CloudAgentTargetStore.forget() }
+            LiveActivityActionBridge.agentSelectionHandler = previousHandler
+        }
+        ConnectionModePreference.set(.cloud)
+        defaults.removeObject(forKey: keys[0])
+        let ids = (0..<8).map { "island-\($0)-\(UUID().uuidString)" }
+        for (index, id) in ids.enumerated() {
+            PairedAndroidDeviceStore.remember(.init(id: id, deviceName: "Phone \(index)", agentKind: nil), defaults: defaults)
+        }
+        let store = MemoryActivityStore([.init(id: "existing", state: state(false), isRunning: true)])
+        let controller = LiveActivityController(store: store)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            callKitController: CallKitController(observesSystemCallbacks: false),
+            liveActivityController: controller, pairedDeviceDefaults: defaults)
+        defer { model.stop() }
+        XCTAssertEqual(Set(model.pairedAndroidAgents.map(\.id)), Set(ids))
+        let result = await LiveActivityActionBridge.selectAgent(ids[7])
+        XCTAssertTrue(result)
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), ids[7])
+        XCTAssertEqual(store.values.first?.state.agents?.first(where: \.isCurrent)?.id, ids[7],
+                       "A selected saved/offline device must not silently display another device as current")
+        XCTAssertEqual(store.values.first?.state.agentDeviceName, "Phone 7")
+        XCTAssertEqual(store.values.first?.state.agentPage, 1, "Keep the chosen device visible on its page")
+        XCTAssertEqual(store.values.first?.state.phase, .offline, "Selection must not invent connectivity")
+
+        let paged = await model.performLiveActivityAction(.switchAgent, callID: "")
+        XCTAssertTrue(paged)
+        await model.refreshLiveActivityIdle()
+        XCTAssertEqual(store.values.first?.state.agentPage, 0, "Explicit paging must release selection focus")
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), ids[7], "Paging does not change the phone")
+        XCTAssertEqual(store.values.first?.state.agentDeviceName, "Phone 7")
+
+        model.bindAndroidAgent(ids[2])
+        await model.refreshLiveActivityIdle()
+        XCTAssertEqual(store.values.first?.state.agents?.first(where: \.isCurrent)?.id, ids[2])
+
+        model.callKit.setEnabled(false)
+        let call = IncomingVoIPCall(bluetoothCallID: "island-call", uuid: UUID(), generation: 1,
+                                   number: nil, agentID: ids[2])
+        model.callKitDidReceiveIncoming(call)
+        XCTAssertTrue(model.callLifecycleSnapshot.state.representsCall)
+        _ = await LiveActivityActionBridge.selectAgent(ids[7])
+        _ = await model.performLiveActivityAction(.switchAgent, callID: "")
+        XCTAssertEqual(AndroidAgentBindingPreference.selected(), ids[2], "An incoming call still blocks device switching")
+        XCTAssertEqual(model.callLifecycleSnapshot.callUUID, call.uuid)
+        XCTAssertEqual(store.values.first?.state.agentPage, 0)
+    }
+
+    func testSelectionFocusFollowsReorderingAndAdaptiveCapacityWithOwnSignals() {
+        let now = Date()
+        let agents = (0..<8).map { i in
+            AndroidAgentPresentation(id: "device-\(i)", deviceName: "Phone \(i)", phoneNumber: "202555010\(i)",
+                agentKind: nil, cloudOnline: false, vowlanOnline: true, bluetoothOnline: false, isCurrent: i == 0)
+        }
+        let chosen = agents[7]
+        let signals = Dictionary(uniqueKeysWithValues: agents.enumerated().map { i, agent in
+            (agent.id, [SIMSignalSummary(id: 0, title: "SIM 1",
+                signal: .init(level: i == 7 ? 2 : 4, observedAtMS: now.timeIntervalSince1970 * 1000))])
+        })
+        for showNumbers in [false, true] {
+            for order in [agents, [chosen] + agents.dropLast()] {
+                let snapshot = LiveActivityAgentSnapshot(agent: chosen, pairedAgentCount: agents.count,
+                    agents: order, page: 0, revealingAgentID: chosen.id, signals: signals, showNumbers: showNumbers)
+                XCTAssertEqual(snapshot.pageSize, showNumbers ? 4 : 6)
+                XCTAssertEqual(snapshot.page, order.first?.id == chosen.id ? 0 : 1)
+                XCTAssertEqual(snapshot.agents.filter(\.isCurrent).map(\.id), [chosen.id])
+                let content = LiveActivityStateBuilder.make(call: nil, callerName: nil, moduleOnline: true,
+                    radio: nil, agent: snapshot, idleStartedAt: now)
+                XCTAssertEqual(content.compactCurrentSIMSignals(at: now).map { $0.signal?.level }, [2],
+                               "The compact island must follow the selected phone, not the first row")
+            }
+        }
+        let removed = LiveActivityAgentSnapshot(agent: agents[0], pairedAgentCount: 7,
+            agents: Array(agents.dropLast()), page: 1, revealingAgentID: chosen.id, showNumbers: false)
+        XCTAssertEqual(removed.page, 1, "A removed selection falls back to a valid requested page")
+    }
+
+    func testRapidSelectionsCoalesceToLatestDeviceBeforeReturning() async {
+        let store = MemoryActivityStore([]), started = expectation(description: "previous write suspended")
+        let controller = LiveActivityController(store: store)
+        await publish(controller, online: true)
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = { await withCheckedContinuation { resume = $0; started.fulfill() } }
+        let old = Task { await self.publish(controller, online: false) }
+        await fulfillment(of: [started], timeout: 2)
+        var completed: [String] = []
+        var pending: [Task<Void, Never>] = []
+        for id in ["B", "C"] {
+            let submitted = expectation(description: "selected \(id)")
+            pending.append(Task {
+                let agent = AndroidAgentPresentation(id: id, deviceName: id, phoneNumber: nil,
+                    agentKind: nil, cloudOnline: true, vowlanOnline: false, bluetoothOnline: false, isCurrent: true)
+                submitted.fulfill()
+                await controller.update(call: nil, callerName: nil, moduleOnline: false, radio: nil,
+                    agent: .init(agent: agent, pairedAgentCount: 1, agents: [agent]), appIsActive: false, force: true)
+                completed.append(id)
+            })
+            await fulfillment(of: [submitted], timeout: 2)
+        }
+        XCTAssertTrue(completed.isEmpty)
+        store.beforeUpdate = nil
+        resume?.resume()
+        await old.value
+        for task in pending { await task.value }
+        XCTAssertEqual(Set(completed), ["B", "C"])
+        XCTAssertEqual(store.values.first?.state.agents?.first(where: \.isCurrent)?.id, "C")
+        XCTAssertEqual(store.maximumConcurrentWrites, 1)
+    }
+
     private func state(_ online: Bool) -> State {
         LiveActivityStateBuilder.make(call: nil, callerName: nil, moduleOnline: online,
             radio: nil, idleStartedAt: Date(timeIntervalSince1970: 0))
@@ -38,6 +377,49 @@ final class LiveActivityReconciliationTests: XCTestCase {
     private func publish(_ controller: LiveActivityController, online: Bool, foreground: Bool = true) async {
         await controller.update(call: nil, callerName: nil, moduleOnline: online, radio: nil,
                                 appIsActive: foreground)
+    }
+
+    func testNumberToggleRepublishesExistingActivityWithoutDeviceChange() async throws {
+        let defaults = LiveActivitySIMNumberPreference.defaults
+        let key = LiveActivitySIMNumberPreference.key
+        let original = defaults.object(forKey: key)
+        let privacyKey = LiveActivityNumberPrivacyPreference.key
+        let originalPrivacy = defaults.object(forKey: privacyKey)
+        defaults.set(true, forKey: privacyKey)
+        defer {
+            if let original { defaults.set(original, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+            if let originalPrivacy { defaults.set(originalPrivacy, forKey: privacyKey) }
+            else { defaults.removeObject(forKey: privacyKey) }
+        }
+        let device = AndroidAgentPresentation(id: "phone", deviceName: "Phone", phoneNumber: "13800000000",
+            agentKind: nil, cloudOnline: false, vowlanOnline: true, bluetoothOnline: true, isCurrent: true)
+        let snapshot = LiveActivityAgentSnapshot(agent: device, pairedAgentCount: 1, agents: [device],
+            signals: [device.id: [.init(id: 0, title: "SIM 1", signal: nil, phoneNumber: device.phoneNumber)]])
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        for enabled in [false, true, false] {
+            defaults.set(enabled, forKey: key)
+            await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil,
+                                    agent: snapshot, appIsActive: true)
+            let published = try XCTUnwrap(store.values.first?.state)
+            XCTAssertEqual(published.simNumbersVisible, enabled)
+            let display = published.resolvingSIMVisibility(fallbackNumbers: !enabled, fallbackSignals: true)
+            XCTAssertEqual(display.agents?.first?.simSignals?.first?.phoneNumber,
+                           enabled ? "•••• 0000" : nil)
+            XCTAssertEqual(store.created, 1, "A preference change updates the existing island")
+        }
+        defaults.set(true, forKey: key)
+        for privacy in [true, false, true] {
+            defaults.set(privacy, forKey: privacyKey)
+            await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil,
+                                    agent: snapshot, appIsActive: true)
+            let published = try XCTUnwrap(store.values.first?.state)
+            XCTAssertEqual(published.simNumberPrivacyEnabled, privacy)
+            XCTAssertEqual(published.agents?.first?.simSignals?.first?.phoneNumber,
+                           privacy ? "•••• 0000" : device.phoneNumber)
+            XCTAssertEqual(store.created, 1)
+        }
     }
 
     func testRestartReconcilesDuplicateAndEndedCards() async {
@@ -112,10 +494,13 @@ final class LiveActivityReconciliationTests: XCTestCase {
         }
         let old = Task { await self.publish(controller, online: false) }
         await fulfillment(of: [started], timeout: 2)
-        await publish(controller, online: true)
+        let submitted = expectation(description: "newer online update submitted")
+        let newer = Task { submitted.fulfill(); await self.publish(controller, online: true) }
+        await fulfillment(of: [submitted], timeout: 2)
         store.beforeUpdate = nil
         resume?.resume()
         await old.value
+        await newer.value
         XCTAssertEqual(store.values.first?.state.phase, .standby)
         XCTAssertEqual(store.maximumConcurrentWrites, 1)
     }
@@ -131,10 +516,14 @@ final class LiveActivityReconciliationTests: XCTestCase {
         }
         let old = Task { await self.publish(controller, online: false) }
         await fulfillment(of: [started], timeout: 2)
+        let submitted = expectation(description: "queued selection")
+        let queued = Task { submitted.fulfill(); await self.publish(controller, online: true) }
+        await fulfillment(of: [submitted], timeout: 2)
         controller.setEnabled(false)
         await publish(controller, online: true)
         resume?.resume()
         await old.value
+        await queued.value
         XCTAssertTrue(store.values.isEmpty)
         XCTAssertEqual(store.created, 1)
     }
@@ -717,6 +1106,50 @@ final class RemoteDirectTests: XCTestCase {
         controller.startBrowsing()
         XCTAssertEqual(controller.availability.endpoint, local.endpoint)
         XCTAssertEqual(controller.discoveredAgents.first(where: { $0.id == id })?.endpoint, local.endpoint)
+    }
+
+    func testControllerRestoresHistoricalTailnetWhenManualLANIsUnavailable() throws {
+        let id = "tailnet-restore-" + UUID().uuidString
+        let previousBinding = AndroidAgentBindingPreference.selected()
+        AndroidAgentBindingPreference.set(id)
+        let controller = VoWLANController()
+        defer {
+            controller.stopBrowsing()
+            VoWLANManualRouteStore.remove(agentID: id)
+            VoWLANPairingRecordStore.remove(agentID: id)
+            AndroidAgentBindingPreference.set(previousBinding)
+        }
+        let host = try XCTUnwrap(["192.168.245.250", "10.254.253.252", "172.31.252.251"]
+            .first { !LocalWiFiSubnet.contains($0) })
+        let lan = try VoWLANEndpoint(host: host, controlPort: 7592, pcmPort: 7593)
+        let tailnet = try VoWLANEndpoint(host: "100.100.1.7", controlPort: 7592, pcmPort: 7593)
+        for endpoint in [tailnet, lan] {
+            VoWLANPairingRecordStore.remember(agentID: id, credential: credential,
+                endpoint: endpoint, deviceName: "fixture")
+        }
+        // Reproduce build 200: only LAN remains in the legacy manual store.
+        try VoWLANManualRouteStore.save(.init(agentID: id, host: lan.host,
+            controlPort: lan.controlPort, pcmPort: lan.pcmPort))
+        controller.startBrowsing()
+        XCTAssertEqual(controller.availability.endpoint, tailnet)
+        XCTAssertEqual(controller.discoveredAgents.first(where: { $0.id == id })?.endpoint, tailnet)
+        XCTAssertFalse(controller.availability.isOnlineForDisplay, "Saved IPs still require signed health")
+    }
+
+    func testControllerDoesNotReplaceBoundMissingDeviceWithAnotherSavedDevice() throws {
+        let id = "unbound-tailnet-" + UUID().uuidString
+        let previousBinding = AndroidAgentBindingPreference.selected()
+        AndroidAgentBindingPreference.set("missing-" + UUID().uuidString)
+        let controller = VoWLANController()
+        defer {
+            controller.stopBrowsing()
+            VoWLANManualRouteStore.remove(agentID: id)
+            AndroidAgentBindingPreference.set(previousBinding)
+        }
+        try VoWLANManualRouteStore.save(.init(agentID: id, host: "100.100.1.7",
+            controlPort: 7592, pcmPort: 7593))
+        controller.startBrowsing()
+        XCTAssertNil(controller.availability.endpoint)
     }
 
     func testFallbackIsSameDeviceBoundedAndPreservesPreferredRemoteIdentity() throws {
@@ -2049,6 +2482,21 @@ final class VoWLANNetworkRecoveryTests: XCTestCase {
 }
 
 final class HistoryAttentionTests: XCTestCase {
+    func testNegativeSlotSnapshotCannotErasePersistedKnownLine() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LocalHistoryStore(directoryURL: directory)
+        let old = CallRecord(id: "call", index: 0, direction: "incoming", state: "ended", number: "10086",
+            startedAt: Date(timeIntervalSince1970: 100), updatedAt: Date(timeIntervalSince1970: 101),
+            endedAt: Date(timeIntervalSince1970: 101), missed: true, sourceAgentID: "redmi", slotIndex: 1)
+        _ = try XCTUnwrap(store.ingestCallHistory([old]))
+        var legacy = old
+        legacy.slotIndex = -1
+        let merged = try XCTUnwrap(store.ingestCallHistory([legacy]))
+        XCTAssertEqual(merged.first?.physicalSIMSlotIndex, 1)
+        XCTAssertEqual(LocalHistoryStore(directoryURL: directory).loadCallHistory().first?.physicalSIMSlotIndex, 1)
+    }
+
     func testReadStatePersistsAndKeepsDevicesAndNewDeliveriesSeparate() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -4503,6 +4951,49 @@ final class AirSIMTests: XCTestCase {
         )
     }
 
+    func testPeerConnectedCarriesItsRole() throws {
+        let peer = try XCTUnwrap(CloudPCMControlMessage.decode(#"{"event":"peer_connected","role":"agent"}"#))
+        XCTAssertEqual(peer.status, "peer_connected")
+        XCTAssertEqual(peer.role, "agent")
+        XCTAssertNil(try XCTUnwrap(CloudPCMControlMessage.decode(#"{"status":"answer_ok","call_id":"x"}"#)).role)
+    }
+
+    func testRelayCapacityFailureIsDistinguishable() {
+        guard case let .relayUnavailable(status, detail) = CloudCallControlClientError.from(
+            statusCode: 503, detail: "relay_capacity_exhausted") else { return XCTFail("503 is a Relay failure") }
+        XCTAssertEqual(status, 503)
+        XCTAssertEqual(detail, "relay_capacity_exhausted")
+        XCTAssertEqual(CloudCallControlClientError.from(statusCode: 429, detail: nil).errorDescription,
+                       "Relay 拒绝了通话控制（HTTP 429）", "The visible message is unchanged")
+        guard case .rejected("bad") = CloudCallControlClientError.from(statusCode: 400, detail: "bad") else {
+            return XCTFail("400 stays a rejection")
+        }
+    }
+
+    func testOnlyErrorsNamingThisAnswerCanFailIt() throws {
+        let uuid = try XCTUnwrap(UUID(uuidString: "6F9619FF-8B86-D011-B42D-00C04FC964FF"))
+        func identifies(_ json: String) throws -> Bool {
+            try XCTUnwrap(CloudPCMControlMessage.decode(json)).identifiesAnswer(callID: "c1", uuid: uuid, generation: 2)
+        }
+        let id = #""call_id":"c1","call_uuid":"6f9619ff-8b86-d011-b42d-00c04fc964ff","generation":2"#
+        XCTAssertTrue(try identifies(#"{"status":"action_error",\#(id)}"#), "Standalone: identity, no action")
+        XCTAssertTrue(try identifies(#"{"status":"action_error","action":"answer",\#(id)}"#), "AVF answer error")
+        // AVF answers Relay events (peer_connected, owner_claimed) with this exact reply.
+        XCTAssertFalse(try identifies(#"{"status":"action_error","message":"公网控制不属于当前通话"}"#))
+        XCTAssertFalse(try identifies(#"{"status":"action_error","action":"end",\#(id)}"#), "Another action's error")
+        XCTAssertFalse(try identifies(
+            #"{"status":"action_error","call_id":"c1","call_uuid":"6f9619ff-8b86-d011-b42d-00c04fc964ff","generation":1}"#))
+    }
+
+    func testCloudAnswerFailureNotificationShowsWhileTheAppIsOpen() {
+        let content = CloudAnswerFailureNotifier.content(for: .androidNoAudio(callAnswered: false))
+        XCTAssertEqual(content.title, "通话未接通")
+        XCTAssertEqual(content.body, "设备无法传送语音：检查设备的音频桥服务与权限后重试")
+        XCTAssertTrue(CloudAnswerFailureNotifier.presentsInForeground(content.userInfo))
+        XCTAssertFalse(CloudAnswerFailureNotifier.presentsInForeground(["event": "incoming_sms"]))
+        XCTAssertEqual(CloudAnswerFailureNotifier.content(for: .answeredElsewhere).body, "已在其他设备接听")
+    }
+
     func testCloudSelfTestReportOnlyPassesWhenEveryStagePasses() {
         var report = CloudSelfTestReport.initial
         XCTAssertFalse(report.allPassed)
@@ -4571,16 +5062,24 @@ final class AirSIMTests: XCTestCase {
         XCTAssertEqual(LiveActivityNumberFormatter.display(""), "未配置")
     }
 
-    func testLiveActivityAgentPagingUsesThreePerPage() {
-        XCTAssertEqual(LiveActivityAgentPaging.pageSize, 3)
-        XCTAssertEqual(LiveActivityAgentPaging.pageCount(for: 0), 1)
-        XCTAssertEqual(LiveActivityAgentPaging.pageCount(for: 3), 1)
-        XCTAssertEqual(LiveActivityAgentPaging.pageCount(for: 4), 2)
-        XCTAssertEqual(LiveActivityAgentPaging.pageCount(for: 7), 3)
-        XCTAssertEqual(LiveActivityAgentPaging.slice(Array(0..<7), requestedPage: 0), [0, 1, 2])
-        XCTAssertEqual(LiveActivityAgentPaging.slice(Array(0..<7), requestedPage: 1), [3, 4, 5])
-        XCTAssertEqual(LiveActivityAgentPaging.slice(Array(0..<7), requestedPage: 2), [6])
-        XCTAssertEqual(LiveActivityAgentPaging.slice(Array(0..<7), requestedPage: 9), [6])
+    func testLiveActivityGridPagingAdaptsWithoutLosingDevices() {
+        let numbers: [[SIMSignalSummary]] = [[.init(id: 0, title: "SIM 1", signal: nil, phoneNumber: "13800000000"),
+                                             .init(id: 1, title: "SIM 2", signal: nil, phoneNumber: "13900000000")]]
+        XCTAssertEqual(LiveActivityAgentPaging.capacity(showNumbers: false, signals: numbers), 6)
+        XCTAssertEqual(LiveActivityAgentPaging.capacity(showNumbers: true, signals: numbers), 4)
+        XCTAssertEqual(LiveActivityAgentPaging.capacity(showNumbers: true, signals: []), 6)
+        for size in [4, 6] {
+            XCTAssertEqual(LiveActivityAgentPaging.pageCount(for: 0, pageSize: size), 1)
+            let pages = LiveActivityAgentPaging.pageCount(for: 13, pageSize: size)
+            let rows = (0..<pages).flatMap { LiveActivityAgentPaging.slice(Array(0..<13), requestedPage: $0, pageSize: size) }
+            XCTAssertEqual(rows, Array(0..<13))
+            XCTAssertEqual(LiveActivityAgentPaging.slice(Array(0..<13), requestedPage: 99, pageSize: size), [12])
+        }
+        XCTAssertEqual(LiveActivityAgentPaging.columns(pageSize: 6, count: 6), 3)
+        XCTAssertEqual(LiveActivityAgentPaging.columns(pageSize: 4, count: 4), 2)
+        XCTAssertEqual(LiveActivityAgentPaging.columns(pageSize: 6, count: 1), 1)
+        XCTAssertEqual(LiveActivityAgentPaging.pageIndex(2, for: 7, pageSize: 6), 1)
+        XCTAssertEqual(LiveActivityAgentPaging.normalizedSize(999), 2)
     }
 
     func testLiveActivityPinnedAgentsMoveToTop() {
@@ -4726,12 +5225,15 @@ final class AirSIMTests: XCTestCase {
             idleStartedAt: Date(timeIntervalSince1970: 1)
         )
 
-        XCTAssertEqual(state.agents?.count, 3)
+        XCTAssertEqual(state.agents?.count, 2)
         XCTAssertEqual(state.agents?.filter(\.isCurrent).map(\.id), ["oneplus"])
         XCTAssertEqual(state.agentDeviceName, "一加 12")
         XCTAssertEqual(state.agents?.first(where: { $0.id == "samsung" })?.transport, .vowlan)
         XCTAssertEqual(state.agents?.first(where: { $0.id == "oneplus" })?.transport, .bluetooth)
-        XCTAssertEqual(state.agents?.first(where: { $0.id == "xiaomi" })?.transport, .cloud)
+        let next = LiveActivityAgentSnapshot(agent: nil, pairedAgentCount: agents.count,
+            agents: agents, currentID: "oneplus", page: 1)
+        XCTAssertEqual(next.agents.first?.id, "xiaomi")
+        XCTAssertEqual(next.agents.first?.transport, .cloud)
     }
 
     func testHiddenLiveActivityDoesNotRegisterPushToStartToken() {
@@ -6219,6 +6721,27 @@ final class CloudSIMSelectionTests: XCTestCase {
         catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
         XCTAssertEqual(submitted, ["sim-2"])
         XCTAssertEqual(queries, 1, "dial must not add a status round trip")
+
+        // A diagnostic snapshot and the picker must agree when a saved account
+        // disappears. Never substitute the other SIM when dispatching a call.
+        response = try status("[{\"id\":\"sim-1\",\"label\":\"SIM 1\",\"default\":true}]")
+        model.acceptCloudDiagnosticStatus(response)
+        XCTAssertNil(model.selectedSIMSlotID(for: agent))
+        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "sim-2")
+        do { try await model.callKitStart(number: "10086"); XCTFail("stale SIM must not dial") }
+        catch { XCTAssertTrue(error is SIMAccountSelection.SelectionError) }
+        XCTAssertEqual(submitted, ["sim-2"], "invalid selection must not reach the backend")
+        XCTAssertEqual(queries, 1, "accepting the diagnostic result must not fetch a second snapshot")
+
+        let repair = try XCTUnwrap(model.cloudSIMSelectionRepair)
+        XCTAssertEqual(repair.agentID, agent)
+        XCTAssertFalse(model.confirmCloudSIMSelection("not-offered", repair: repair))
+        XCTAssertTrue(model.confirmCloudSIMSelection("sim-1", repair: repair))
+        XCTAssertFalse(model.confirmCloudSIMSelection("sim-1", repair: repair), "old repair cannot apply twice")
+        XCTAssertEqual(model.selectedSIMSlotID(for: agent), "sim-1")
+        do { try await model.callKitStart(number: "10086"); XCTFail("fixture must fail") }
+        catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
+        XCTAssertEqual(submitted, ["sim-2", "sim-1"])
         response = try status("[]")
         _ = await model.refreshCloudStatusForDiagnostics()
         XCTAssertTrue(model.simSlots(for: agent).isEmpty)
@@ -6326,6 +6849,293 @@ final class NetworkDiagnosticsTests: XCTestCase {
 }
 
 final class SIMSignalDisplayTests: XCTestCase {
+    func testUnknownPhysicalSlotNeverBecomesSIMZeroAcrossPresentations() throws {
+        for index in [-1, -2, 8, Int.max] {
+            let slot = AndroidSIMSlot(id: "opaque-subscription-73", label: "Carrier", number: "2025550101",
+                isDefault: true, slotIndex: index, subID: 73, carrierName: "Carrier", isEmbedded: false,
+                isDefaultVoice: true, isDefaultSMS: true)
+            XCTAssertEqual(slot.displaySlotTitle, "SIM 未知")
+            let row = try XCTUnwrap(AndroidSIMSlot.signalSummaries([slot]).first)
+            XCTAssertEqual(row.title, "SIM 未知")
+            XCTAssertNil(row.slotBadge)
+            XCTAssertEqual(row.phoneNumber, "2025550101", "Unknown slot does not remove the known number")
+        }
+        for (index, label, expected) in [(0, "SIM 0", "SIM 1"), (1, "Wrong label", "SIM 2"),
+                                          (-1, "SIM 2", "SIM 2"), (-1, "SIM 0", "SIM 未知")] {
+            let slot = AndroidSIMSlot(id: "opaque-42", label: label, number: nil, isDefault: nil,
+                slotIndex: index, subID: 42, carrierName: nil, isEmbedded: nil,
+                isDefaultVoice: nil, isDefaultSMS: nil)
+            XCTAssertEqual(slot.displaySlotTitle, expected)
+        }
+    }
+
+    func testOldSIMZeroSMSShowsUnknownWithoutChangingMessageIdentityOrStoredValue() throws {
+        for raw in [nil, "SIM 0", "SIM -1", "SIM ?", "卡槽未知", "SIM 100"] as [String?] {
+            for direction in [SMSDirection.incoming, .outgoing] {
+                let message = SMSMessage(sender: "10010", content: "fixture", code: nil,
+                    timestamp: Date(timeIntervalSince1970: 100), deliveryID: "fixture", direction: direction,
+                    sourceAgentID: "phone", simSlot: raw)
+                let restored = try JSONDecoder().decode(SMSMessage.self, from: JSONEncoder().encode(message))
+                XCTAssertEqual(restored.simDeliveryLabel, "\(direction == .outgoing ? "通过" : "接收于") SIM 未知")
+                XCTAssertEqual(restored.id, message.id)
+                XCTAssertEqual(restored.simSlot, raw)
+            }
+        }
+    }
+
+    func testLegacyUnknownIslandRowsHaveNoQuestionMarkBadge() {
+        for title in ["卡槽未知", "SIM 未知", "SIM 0", "SIM ?", "蜂窝"] {
+            XCTAssertNil(SIMSignalSummary(id: 0, title: title, signal: nil).slotBadge)
+        }
+        XCTAssertEqual(SIMSignalSummary(id: 0, title: "SIM 2", signal: nil).slotBadge, "2",
+                       "Badge follows the physical label, never the row ID")
+    }
+
+    func testCarrierStaysWithPhysicalSIMAndSurvivesPrivacyAndOlderPayloads() throws {
+        let slots = try JSONDecoder().decode([AndroidSIMSlot].self, from: Data(#"[{"id":"b","label":"SIM 2","slot_index":1,"number":"2025550102","carrier_name":"中国联通"},{"id":"a","label":"SIM 1","slot_index":0,"number":"2025550101","carrier_name":" 中国移动 "}]"#.utf8))
+        let rows = AndroidSIMSlot.signalSummaries(slots)
+        XCTAssertEqual(rows.map(\.carrierName), ["中国移动", "中国联通"])
+        XCTAssertEqual(rows.map(\.carrierLabel), ["移动", "联通"])
+        XCTAssertEqual(rows.map(\.phoneNumber), ["2025550101", "2025550102"])
+        XCTAssertEqual(try JSONDecoder().decode([SIMSignalSummary].self, from: JSONEncoder().encode(rows)), rows)
+        XCTAssertEqual(rows.map(\.withoutSignal).map(\.carrierName), rows.map(\.carrierName))
+        let old = try JSONDecoder().decode(SIMSignalSummary.self, from: Data(#"{"i":0,"t":"SIM 1","n":"2025550101"}"#.utf8))
+        XCTAssertNil(old.carrierName)
+        XCTAssertNil(SIMSignalSummary(id: 0, title: "SIM 1", signal: nil, carrierName: " \n ").carrierLabel)
+        let state = AirSIMCallActivityAttributes.ContentState(callID: "", number: "", displayName: "Phone",
+            phase: .standby, startedAt: Date(), agentSIMSignals: rows)
+        let hidden = state.applyingSIMVisibility(showNumbers: false, showSignals: false, privacyMode: true)
+        XCTAssertEqual(hidden.agentSIMSignals?.map(\.carrierName), rows.map(\.carrierName))
+        XCTAssertTrue(hidden.agentSIMSignals?.allSatisfy { $0.phoneNumber == nil } == true)
+    }
+
+    func testPrivacyMasksEveryPublishedSIMNumberAndIsIdempotent() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "island-privacy-\(UUID())"))
+        XCTAssertTrue(LiveActivityNumberPrivacyPreference.isEnabled(defaults: defaults))
+        defaults.set(false, forKey: LiveActivityNumberPrivacyPreference.key)
+        XCTAssertFalse(LiveActivityNumberPrivacyPreference.isEnabled(defaults: defaults))
+        defaults.removeObject(forKey: LiveActivityNumberPrivacyPreference.key)
+        XCTAssertEqual(LiveActivityNumberPrivacyPreference.mask("+1 (202) 555-0101"), "•••• 0101")
+        XCTAssertEqual(LiveActivityNumberPrivacyPreference.mask("•••• 0101"), "•••• 0101")
+        XCTAssertNil(LiveActivityNumberPrivacyPreference.mask(nil))
+        XCTAssertNil(LiveActivityNumberPrivacyPreference.mask("未提供"))
+        let rows = [SIMSignalSummary(id: 0, title: "SIM 1", signal: nil,
+            phoneNumber: "2025550101", carrierName: "中国移动")]
+        let agent = AirSIMCallActivityAttributes.ContentState.AgentSummary(id: "current", name: "Phone",
+            phoneNumber: "2025550101", agentKind: nil, vowlanOnline: true, bluetoothOnline: false,
+            cloudOnline: false, isCurrent: true, simSignals: rows)
+        let source = AirSIMCallActivityAttributes.ContentState(callID: "", number: "", displayName: "Phone",
+            phase: .standby, startedAt: Date(), agentPhoneNumber: "2025550101",
+            agents: [agent], agentSIMSignals: rows)
+        let masked = source.applyingSIMVisibility(showNumbers: true, showSignals: true, privacyMode: true)
+        let payload = try JSONEncoder().encode(masked)
+        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("2025550101"))
+        let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from: payload)
+            .resolvingSIMVisibility(fallbackNumbers: false, fallbackSignals: false, fallbackPrivacy: false)
+        XCTAssertEqual(decoded.agentPhoneNumber, "•••• 0101")
+        XCTAssertEqual(decoded.agentSIMSignals?.first?.phoneNumber, "•••• 0101")
+        XCTAssertEqual(decoded.agents?.first?.phoneNumber, "•••• 0101")
+        XCTAssertEqual(decoded.agents?.first?.simSignals?.first?.phoneNumber, "•••• 0101")
+        XCTAssertEqual(decoded.agentSIMSignals?.first?.carrierName, "中国移动")
+        XCTAssertEqual(source.applyingSIMVisibility(showNumbers: true, showSignals: true, privacyMode: false)
+            .agentPhoneNumber, "2025550101")
+        XCTAssertEqual(source.agentPhoneNumber, "2025550101", "Masking must not change the original device data")
+    }
+
+    func testCompactSignalsOnlyFollowCurrentDeviceIncludingOtherPages() {
+        typealias State = AirSIMCallActivityAttributes.ContentState
+        let now = Date()
+        func rows(_ levels: [Int]) -> [SIMSignalSummary] {
+            levels.enumerated().map { .init(id: $0.offset, title: "SIM \($0.offset + 1)",
+                signal: .init(level: $0.element, observedAtMS: now.timeIntervalSince1970 * 1000)) }
+        }
+        func agent(_ id: String, current: Bool, online: Bool = true, sim: [SIMSignalSummary]) -> State.AgentSummary {
+            .init(id: id, name: id, phoneNumber: nil, agentKind: nil, vowlanOnline: online,
+                bluetoothOnline: false, cloudOnline: false, isCurrent: current, simSignals: sim)
+        }
+        func state(_ devices: [State.AgentSummary], fallback: [SIMSignalSummary]? = nil) -> State {
+            .init(callID: "", number: "", displayName: "Current", phase: .standby, startedAt: now,
+                  vowlanOnline: true, agents: devices, agentSIMSignals: fallback)
+        }
+        let other = agent("other", current: false, sim: rows([4, 4]))
+        let current = agent("current", current: true, sim: rows([1, 2]))
+        let both = state([other, current])
+        XCTAssertEqual(both.compactCurrentSIMSignals(at: now).map { $0.signal?.level }, [1, 2])
+        XCTAssertEqual(state([other], fallback: rows([1, 2])).compactCurrentSIMSignals(at: now).map { $0.signal?.level }, [1, 2])
+        XCTAssertTrue(state([other]).compactCurrentSIMSignals(at: now).isEmpty)
+        XCTAssertTrue(state([other, agent("current", current: true, sim: [])], fallback: rows([3]))
+            .compactCurrentSIMSignals(at: now).isEmpty, "An explicitly empty roster must not borrow another signal")
+        XCTAssertTrue(state([other, agent("current", current: true, online: false, sim: rows([3]))])
+            .compactCurrentSIMSignals(at: now).isEmpty)
+        XCTAssertTrue(both.applyingSIMVisibility(showNumbers: true, showSignals: false)
+            .compactCurrentSIMSignals(at: now).isEmpty)
+        XCTAssertEqual(state([agent("other", current: true, sim: rows([4, 4])),
+                              agent("current", current: false, sim: rows([1, 2]))])
+            .compactCurrentSIMSignals(at: now).map { $0.signal?.level }, [4, 4])
+    }
+
+    @MainActor
+    func testSingleDeviceUsesOneHorizontalSIMRow() throws {
+        let now = Date()
+        let rows = (0..<2).map { SIMSignalSummary(id: $0, title: "SIM \($0 + 1)",
+            signal: .init(level: 3, observedAtMS: now.timeIntervalSince1970 * 1000),
+            phoneNumber: "•••• 010\($0)", carrierName: $0 == 0 ? "中国移动" : "中国联通") }
+        func height(_ sims: [SIMSignalSummary]) throws -> CGFloat {
+            let agent = AirSIMCallActivityAttributes.ContentState.AgentSummary(id: "phone", name: "Phone",
+                phoneNumber: nil, agentKind: nil, vowlanOnline: true, bluetoothOnline: false,
+                cloudOnline: false, isCurrent: true, simSignals: sims)
+            let renderer = ImageRenderer(content: AirSIMAgentGrid(agents: [agent], pageSize: 4, totalDeviceCount: 1)
+                .frame(width: 320).environment(\.colorScheme, .dark))
+            return try XCTUnwrap(renderer.uiImage).size.height
+        }
+        XCTAssertEqual(try height(rows), try height(Array(rows.prefix(1))), accuracy: 0.1,
+                       "A second SIM should use the horizontal space, not add a second row")
+    }
+
+    func testPublishedVisibilitySurvivesExtensionWithUnsharedDefaults() throws {
+        let rows = (0..<2).map { SIMSignalSummary(id: $0, title: "SIM \($0 + 1)",
+            signal: .init(level: $0 + 2, observedAtMS: Date().timeIntervalSince1970 * 1000),
+            phoneNumber: "1380000000\($0)") }
+        let agent = AirSIMCallActivityAttributes.ContentState.AgentSummary(id: "phone", name: "Phone",
+            phoneNumber: "13800000000", agentKind: nil, vowlanOnline: true, bluetoothOnline: true,
+            cloudOnline: false, isCurrent: true, simSignals: rows)
+        let source = AirSIMCallActivityAttributes.ContentState(callID: "", number: "", displayName: "Phone",
+            phase: .standby, startedAt: Date(), agentPhoneNumber: agent.phoneNumber,
+            agents: [agent], agentSIMSignals: rows)
+        for numbers in [false, true] {
+            for signals in [false, true] {
+                let published = source.applyingSIMVisibility(showNumbers: numbers, showSignals: signals)
+                let payload = try JSONEncoder().encode(published)
+                let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from: payload)
+                let display = decoded.liveActivityDisplayState(isStale: false)
+                    .resolvingSIMVisibility(fallbackNumbers: !numbers, fallbackSignals: !signals)
+                XCTAssertEqual(display.agentPhoneNumber, numbers ? agent.phoneNumber : nil)
+                XCTAssertEqual(display.agents?.first?.simSignals?.map(\.phoneNumber), rows.map { numbers ? $0.phoneNumber : nil })
+                XCTAssertEqual(display.agentSIMSignals?.map(\.signal), rows.map { signals ? $0.signal : nil })
+                if !numbers {
+                    XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("1380000000"),
+                                   "Hidden numbers must be removed before ActivityKit receives the payload")
+                }
+            }
+        }
+        XCTAssertNil(source.simNumbersVisible)
+        XCTAssertNil(source.resolvingSIMVisibility(fallbackNumbers: false, fallbackSignals: true).agentPhoneNumber)
+        XCTAssertEqual(source.resolvingSIMVisibility(fallbackNumbers: true, fallbackSignals: true).agentPhoneNumber,
+                       "•••• 0000", "Legacy activities default to privacy mode")
+        var callState = source.applyingSIMVisibility(showNumbers: true, showSignals: false)
+        // A legacy call activity is converted to standby without dropping its display preferences.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(callState)) as? [String: Any])
+        json["phase"] = "active"
+        callState = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self,
+            from: JSONSerialization.data(withJSONObject: json))
+        let standby = callState.liveActivityDisplayState(isStale: true)
+            .resolvingSIMVisibility(fallbackNumbers: false, fallbackSignals: true)
+        XCTAssertEqual(standby.phase, .standby)
+        XCTAssertEqual(standby.agentPhoneNumber, agent.phoneNumber)
+        XCTAssertEqual(standby.simSignalsVisible, false)
+        XCTAssertTrue(standby.agentSIMSignals?.allSatisfy { $0.signal == nil } == true)
+    }
+
+    func testLockScreenRetainsLastSampleButRejectsInvalidFutureAndHiddenSignals() throws {
+        let now = Date(), sample = AndroidSIMSignal(level: 3, observedAtMS: now.timeIntervalSince1970 * 1000)
+        let later = now.addingTimeInterval(3600)
+        XCTAssertNil(sample.freshLevel(at: later))
+        XCTAssertEqual(sample.lastKnownLevel(at: later), 3)
+        XCTAssertNil(sample.lastKnownLevel(at: now.addingTimeInterval(-61)))
+        XCTAssertNil(AndroidSIMSignal(level: 5, observedAtMS: now.timeIntervalSince1970 * 1000).lastKnownLevel(at: later))
+        let state = AirSIMCallActivityAttributes.ContentState(callID: "", number: "", displayName: "MU300",
+            phase: .standby, startedAt: now, transport: .vowlan, signalDBM: -85, signalObservedAt: now,
+            agentSIMSignals: [.init(id: 0, title: "SIM 1", signal: sample, phoneNumber: "13800000000")], signalAgentCount: 1)
+        let display = state.liveActivityDisplayState(isStale: true, at: later)
+        XCTAssertNil(display.freshSignalDBM(at: later))
+        XCTAssertEqual(display.lastKnownSignalDBM(at: later), -85)
+        XCTAssertEqual(display.agentSIMSignals?.first?.signal?.lastKnownLevel(at: later), 3)
+        let hidden = display.applyingSIMVisibility(showNumbers: true, showSignals: false)
+        XCTAssertNil(hidden.signalDBM)
+        XCTAssertNil(hidden.agentSIMSignals?.first?.signal)
+        XCTAssertEqual(hidden.signalAgentCount, 0)
+        XCTAssertEqual(hidden.agentSIMSignals?.first?.phoneNumber, "13800000000")
+        XCTAssertNil(display.applyingSIMVisibility(showNumbers: false, showSignals: true).agentSIMSignals?.first?.phoneNumber)
+    }
+
+    func testAllOnlineDevicesHaveSignalsAcrossPagesWithinActivityBudget() throws {
+        let agents = (0..<13).map { index in
+            AndroidAgentPresentation(id: "phone-00000000-0000-0000-0000-00000000000\(index)",
+                deviceName: "Samsung SM-F766U \(index)", phoneNumber: "13800000000",
+                agentKind: "android", cloudOnline: index > 0, vowlanOnline: index == 2,
+                bluetoothOnline: index == 3, isCurrent: index == 12)
+        }
+        let ordered = LiveActivityAgentOrder.onlineFirst(agents)
+        let signals = Dictionary(uniqueKeysWithValues: agents.map { agent in
+            (agent.id, (0..<2).map { SIMSignalSummary(id: $0, title: "SIM \($0 + 1)",
+                signal: .init(level: $0 + 2, observedAtMS: Date().addingTimeInterval(-900).timeIntervalSince1970 * 1000),
+                phoneNumber: "+861380000000\($0)", carrierName: $0 == 0 ? "中国移动" : "中国联通") })
+        })
+        for showNumbers in [false, true] {
+            let size = showNumbers ? 4 : 6
+            var seen = Set<String>()
+            for page in 0..<LiveActivityAgentPaging.pageCount(for: ordered.count, pageSize: size) {
+                let snapshot = LiveActivityAgentSnapshot(agent: agents.last, pairedAgentCount: agents.count,
+                    agents: ordered, page: page, signals: signals, showNumbers: showNumbers)
+                XCTAssertEqual(snapshot.signalAgentCount, 12)
+                XCTAssertEqual(snapshot.pageSize, size)
+                let state = LiveActivityStateBuilder.make(call: nil, callerName: nil, moduleOnline: true,
+                    radio: nil, agent: snapshot, idleStartedAt: Date())
+                    .applyingSIMVisibility(showNumbers: showNumbers, showSignals: true, privacyMode: true)
+                let data = try JSONEncoder().encode(state)
+                XCTAssertLessThan(data.count + 100, 4096, "Leave room for static attributes")
+                let decoded = try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self, from: data)
+                XCTAssertEqual(decoded.agentPageSize, size)
+                for row in decoded.agents ?? [] {
+                    seen.insert(row.id)
+                    XCTAssertEqual(row.simSignals?.map { $0.signal?.level }, [2, 3])
+                    XCTAssertEqual(row.simSignals?.compactMap(\.phoneNumber).count, showNumbers ? 2 : 0)
+                }
+            }
+            XCTAssertEqual(seen, Set(agents.map(\.id)))
+        }
+    }
+
+    func testIslandDoesNotResurrectWidgetNumbersWithoutCurrentSIMData() {
+        let cached = [SIMSignalSummary(id: 0, title: "SIM 1", signal: nil, phoneNumber: "13800000000")]
+        XCTAssertTrue(SIMSignalSummary.displayRows(live: nil, cached: cached, allowCached: false).isEmpty)
+        XCTAssertTrue(SIMSignalSummary.displayRows(live: [], cached: cached, allowCached: false).isEmpty)
+        let newSIM = [SIMSignalSummary(id: 0, title: "SIM 1", signal: nil, phoneNumber: nil)]
+        XCTAssertNil(SIMSignalSummary.displayRows(live: newSIM, cached: cached, allowCached: false).first?.phoneNumber)
+        XCTAssertEqual(SIMSignalSummary.displayRows(live: cached, cached: nil, allowCached: false), cached,
+                       "Missing signal does not hide a number supplied by the current SIM")
+    }
+
+    @MainActor
+    func testRenderDenseIslandGridWithinHeightBudget() throws {
+        for numbers in [false, true] {
+            let size = numbers ? 4 : 6
+            let agents = (0..<size).map { index in
+                AirSIMCallActivityAttributes.ContentState.AgentSummary(id: "phone-\(index)",
+                    name: ["BLUEFOX NX1", "OnePlus LE2120", "Samsung SM-F766U", "AirSIM MU300"][index % 4],
+                    phoneNumber: nil, agentKind: nil, vowlanOnline: index % 3 == 0,
+                    bluetoothOnline: index % 3 == 1, cloudOnline: index % 3 == 2, isCurrent: index == 0,
+                    simSignals: (0..<2).map { slot in .init(id: slot, title: "SIM \(slot + 1)",
+                        signal: .init(level: (index + slot) % 5, observedAtMS: Date().timeIntervalSince1970 * 1000),
+                        phoneNumber: numbers ? "•••• 000\(slot)" : nil,
+                        carrierName: slot == 0 ? "中国移动" : "中国联通") })
+            }
+            for width in [CGFloat(320), CGFloat(370)] {
+                let view = AirSIMAgentGrid(agents: agents, pageSize: size)
+                    .padding(8).frame(width: width).background(Color.black)
+                    .environment(\.colorScheme, .dark)
+                let renderer = ImageRenderer(content: view); renderer.scale = 3
+                let image = try XCTUnwrap(renderer.uiImage)
+                XCTAssertGreaterThan(image.size.width, 0)
+                XCTAssertGreaterThan(image.size.height, 0)
+                XCTAssertLessThanOrEqual(image.size.height, 132, "Leave height for island header and system margins")
+                // Assert layout independently of the test host's PNG encoder.
+                // Visual previews are exported by the standalone ImageRenderer harness.
+                XCTAssertEqual(image.size.width, width, accuracy: 0.1)
+            }
+        }
+    }
+
     func testUnavailableTransportRetainsAllNumbersButConfirmedRemovalClearsThem() throws {
         let cached = (0..<8).map { index in
             SIMSignalSummary(id:index,title:"SIM \(index+1)",signal:.init(level:4,observedAtMS:1795150000000),phoneNumber:"1380000000\(index)")
@@ -6366,7 +7176,7 @@ final class SIMSignalDisplayTests: XCTestCase {
             startedAt:Date(),transport:.vowlan,agents:[agent])
         let stale = state.liveActivityDisplayState(isStale:true)
         XCTAssertEqual(stale.agents?.first?.simSignals?.map(\.phoneNumber), ["13800000001", "13900000002"])
-        XCTAssertTrue(stale.agents?.first?.simSignals?.allSatisfy { $0.signal == nil } == true)
+        XCTAssertEqual(stale.agents?.first?.simSignals?.map { $0.signal?.level }, [4, 1])
     }
 
     func testUnknownIsDistinctFromZeroAndMalformedSignalDoesNotHideSIM() throws {
@@ -6400,17 +7210,18 @@ final class SIMSignalDisplayTests: XCTestCase {
         XCTAssertNil(old.simSignals)
     }
 
-    func testLiveActivityStaleClearsSignalWithoutMarkingDeviceOffline() throws {
+    func testLiveActivityStaleRetainsLastSignalWithoutMarkingDeviceOffline() throws {
         let agent = AirSIMCallActivityAttributes.ContentState.AgentSummary(id:"a",name:"Phone",phoneNumber:nil,agentKind:nil,
             vowlanOnline:false,bluetoothOnline:true,cloudOnline:false,isCurrent:true,
             simSignals:[.init(id:0,title:"SIM 1",signal:.init(level:2,observedAtMS:1795150000000))])
         let state = AirSIMCallActivityAttributes.ContentState(callID:"",number:"",displayName:"Phone",phase:.standby,
             startedAt:Date(),transport:.bluetooth,agents:[agent])
         XCTAssertEqual(state.simSignalExpirationDate?.timeIntervalSince1970, 1795150300)
-        let stale = state.liveActivityDisplayState(isStale:true)
+        let stale = state.liveActivityDisplayState(isStale: true,
+            at: Date(timeIntervalSince1970: 1795150300))
         XCTAssertEqual(stale.phase, .standby)
         XCTAssertEqual(stale.agents?.first?.bluetoothOnline, true)
-        XCTAssertNil(stale.agents?.first?.simSignals?.first?.signal)
+        XCTAssertEqual(stale.agents?.first?.simSignals?.first?.signal?.lastKnownLevel(at: Date(timeIntervalSince1970: 1795150600)), 2)
         XCTAssertEqual(state.liveActivityDisplayState(isStale:false), state)
         XCTAssertEqual(try JSONDecoder().decode(AirSIMCallActivityAttributes.ContentState.self,
             from: JSONEncoder().encode(state)), state)
@@ -6432,6 +7243,95 @@ final class VoWLANLANFirstIntegrationTests: XCTestCase {
         .init(id: "pair-\(id)", agentID: id, deviceName: id, createdAt: Date(), lastSeenAt: Date(),
               endpoints: endpoints.map { .init($0) })
     }
+    private func saved(_ history: [VoWLANPairingRecord], manual: [VoWLANManualRoute] = []) -> [VoWLANManualRoute] {
+        VoWLANRouteCandidates.savedRoutes(manual: manual, pairings: history,
+            permitsAgent: { _ in true }, permitsEndpoint: { _, _ in true })
+    }
+
+    func testColdRestoreUsesTailnetOutsideLANInEitherPairingOrder() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        for history in [[lan, tailnet], [tailnet, lan]] {
+            let routes = saved([pairing(history)])
+            XCTAssertEqual(Set(routes.compactMap(\.endpoint)), [lan, tailnet])
+            let away = VoWLANRouteCandidates.merge(discovered: [], manual: routes,
+                live: [], preferred: nil, canProbeLAN: { _ in false })
+            XCTAssertEqual(away.first?.endpoint, tailnet)
+            let home = VoWLANRouteCandidates.merge(discovered: [], manual: routes,
+                live: [], preferred: nil, canProbeLAN: { $0 == lan })
+            XCTAssertEqual(home.first?.endpoint, lan)
+        }
+    }
+
+    func testLegacyManualLANDoesNotHideTailnetInPairingHistory() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        let manualLAN = VoWLANManualRoute(agentID: "peer", host: lan.host,
+            controlPort: lan.controlPort, pcmPort: lan.pcmPort)
+        let routes = saved([pairing([tailnet, lan])], manual: [manualLAN])
+        XCTAssertEqual(routes.count, 2)
+        XCTAssertEqual(VoWLANRouteCandidates.merge(discovered: [], manual: routes,
+            live: [], preferred: nil, canProbeLAN: { _ in false }).first?.endpoint, tailnet)
+    }
+
+    func testSameSubnetCollisionFallsBackToSavedTailnetAndStaysThere() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        let routes = saved([pairing([tailnet, lan])])
+        let initial = VoWLANRouteCandidates.merge(discovered: [agent(lan)], manual: routes,
+            live: [], preferred: nil, canProbeLAN: { $0 == lan })
+        XCTAssertEqual(initial.first?.endpoint, lan)
+        let fallback = try XCTUnwrap(VoWLANRouteCandidates.alternateManualRoute(
+            routes, agentID: "peer", failed: lan, attempted: [lan])?.endpoint)
+        XCTAssertEqual(fallback, tailnet)
+        let switched = VoWLANRouteCandidates.merge(discovered: [agent(lan)], manual: routes,
+            live: initial, preferred: fallback, canProbeLAN: { _ in false })
+        XCTAssertEqual(switched.first?.endpoint, tailnet)
+        XCTAssertEqual(VoWLANRouteCandidates.merge(discovered: [agent(lan)], manual: routes,
+            live: switched, preferred: fallback, canProbeLAN: { _ in true }).first?.endpoint, tailnet)
+        XCTAssertNil(VoWLANRouteCandidates.alternateManualRoute(routes, agentID: "peer",
+            failed: fallback, attempted: [lan, tailnet]))
+    }
+
+    func testSavedRecoveryHonorsDeletionAndForgottenDevices() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        let routes = VoWLANRouteCandidates.savedRoutes(manual: [vpn],
+            pairings: [pairing([lan, tailnet]), pairing([tailnet], id: "forgotten")],
+            permitsAgent: { $0 != "forgotten" }, permitsEndpoint: { _, endpoint in endpoint != tailnet })
+        XCTAssertEqual(routes.map(\.agentID), ["peer"])
+        XCTAssertEqual(routes.compactMap(\.endpoint), [lan])
+        XCTAssertNil(VoWLANRouteCandidates.alternateManualRoute(routes, agentID: "peer", failed: lan))
+    }
+
+    func testHistoricalTLSCannotRestoreDisabledRemoteConfiguration() throws {
+        let tls = try endpoint("gateway.example.com", tls: true)
+        let privateVPN = try endpoint("10.88.0.2")
+        XCTAssertEqual(saved([pairing([tls, privateVPN])]).compactMap(\.endpoint), [privateVPN])
+        let remote = VoWLANManualRoute(agentID: "peer", host: tls.host,
+            controlPort: tls.controlPort, pcmPort: tls.pcmPort, tls: true)
+        XCTAssertEqual(saved([pairing([tls, privateVPN])], manual: [remote]).count, 2)
+    }
+
+    func testFailedLANIsNotReintroducedBeforeOverlayDuringRecovery() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        let routes = saved([pairing([tailnet, lan])])
+        let candidates = VoWLANRouteCandidates.merge(discovered: [agent(lan)], manual: routes,
+            live: [agent(lan)], preferred: nil, canProbeLAN: { _ in false })
+        XCTAssertEqual(candidates.first?.endpoint, tailnet)
+        XCTAssertEqual(VoWLANRouteCandidates.orderedRoutes(routes, canProbeLAN: { _ in false }).first?.endpoint, tailnet)
+    }
+
+    func testSavedRouteFallbackNeverBorrowsAnotherDevice() throws {
+        let lan = try endpoint("192.168.31.20"), otherTailnet = try endpoint("100.100.1.7")
+        let routes = saved([pairing([lan]), pairing([otherTailnet], id: "other")])
+        XCTAssertNil(VoWLANRouteCandidates.alternateManualRoute(routes, agentID: "peer", failed: lan))
+        XCTAssertNil(VoWLANRouteCandidates.alternateManualRoute(routes, agentID: nil, failed: lan))
+    }
+
+    func testCallLockedHistoricalEndpointRemainsPinned() throws {
+        let lan = try endpoint("192.168.31.20"), tailnet = try XCTUnwrap(vpn.endpoint)
+        let routes = saved([pairing([tailnet, lan])])
+        XCTAssertEqual(VoWLANRouteCandidates.merge(discovered: [], manual: routes,
+            live: [agent(lan)], preferred: lan, canProbeLAN: { _ in false }).first?.endpoint, lan)
+    }
+
     func testSameSubnetBonjourFirstAndTailnetFallback() throws {
         let lan = try endpoint("192.168.31.20")
         XCTAssertEqual(VoWLANRouteCandidates.merge(discovered: [agent(lan)], manual: [vpn],
@@ -6543,5 +7443,489 @@ enum PairedDeviceRecordsIsolation {
                 if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
             }
         }
+    }
+}
+
+final class ColdCloudAudioHandoffTests: XCTestCase {
+    func testColdAnswerStartsForEitherActivationOrderButNotBeforeBothReady() {
+        func canStart(prepared: Bool, activated: Bool, state: CallLifecycleState = .connecting) -> Bool {
+            CloudCallAudioStartupPolicy.shouldStart(answered: true, mediaPrepared: prepared,
+                lifecycleState: state, isOutgoing: false, managedByCallKit: true,
+                callKitAudioSessionActive: activated)
+        }
+        XCTAssertFalse(canStart(prepared: false, activated: true))
+        XCTAssertFalse(canStart(prepared: true, activated: false))
+        XCTAssertTrue(canStart(prepared: true, activated: true))
+        XCTAssertFalse(canStart(prepared: true, activated: true, state: .ended))
+        XCTAssertFalse(canStart(prepared: true, activated: true, state: .ringing))
+    }
+
+    func testMissingIncomingActiveAcknowledgementStillHasBoundedMediaRecovery() {
+        XCTAssertTrue(CloudCallAudioStartupPolicy.shouldMonitorMedia(answered: true,
+            lifecycleState: .connecting, isOutgoing: false))
+        XCTAssertFalse(CloudCallAudioStartupPolicy.shouldMonitorMedia(answered: false,
+            lifecycleState: .ringing, isOutgoing: false))
+        XCTAssertFalse(CloudCallAudioStartupPolicy.shouldMonitorMedia(answered: true,
+            lifecycleState: .connecting, isOutgoing: true))
+        XCTAssertFalse(CloudCallAudioStartupPolicy.shouldMonitorMedia(answered: true,
+            lifecycleState: .ending, isOutgoing: false))
+        var health = CloudMediaHealthTracker(startedAt: Date(timeIntervalSince1970: 0), maximumRebuilds: 3)
+        for attempt in 1...3 {
+            let now = Date(timeIntervalSince1970: Double(attempt) * 30)
+            XCTAssertEqual(health.evaluate(at: now), .rebuild(.downlinkStalled))
+            XCTAssertTrue(health.beginRebuild(for: .downlinkStalled, at: now))
+        }
+        XCTAssertEqual(health.evaluate(at: Date(timeIntervalSince1970: 120)), .failed(.downlinkStalled))
+    }
+}
+
+@MainActor
+final class IncomingAnswerRouteResolverTests: XCTestCase {
+    func testAutomaticColdAnswerUsesAvailableCloudWithoutWaitingForDiscovery() async {
+        var probes = 0
+        let route: String? = await IncomingAnswerRouteResolver.localRoute(
+            mode: .automatic, cloudMediaAvailable: true, cloudMediaEnabled: true,
+            readyLocal: { probes += 1; return nil },
+            waitLocal: { XCTFail("Authenticated cloud answer must not wait for standby discovery"); return "late-local" })
+        XCTAssertNil(route)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(CallTransportPolicy.preferred(mode: .automatic, vowlanReady: route != nil,
+            cloudMediaAvailable: true, cloudMediaEnabled: true), .cloud)
+    }
+
+    func testAutomaticAnswerStillPrefersVerifiedLocalRoute() async {
+        let route = await IncomingAnswerRouteResolver.localRoute(
+            mode: .automatic, cloudMediaAvailable: true, cloudMediaEnabled: true,
+            readyLocal: { "verified-local" },
+            waitLocal: { XCTFail("Already ready"); return "late-local" })
+        XCTAssertEqual(route, "verified-local")
+        XCTAssertEqual(CallTransportPolicy.preferred(mode: .automatic, vowlanReady: route != nil,
+            cloudMediaAvailable: true), .vowlan)
+    }
+
+    func testLocalOnlyAndUnavailableCloudStillWaitForLocalRecovery() async {
+        let cases: [(AirSIMConnectionMode, Bool, Bool)] = [
+            (.vowlan, true, true), (.localDual, true, true),
+            (.automatic, false, true), (.automatic, true, false)
+        ]
+        for (mode, available, enabled) in cases {
+            var waits = 0
+            let route: String? = await IncomingAnswerRouteResolver.localRoute(
+                mode: mode, cloudMediaAvailable: available, cloudMediaEnabled: enabled,
+                readyLocal: { nil }, waitLocal: { waits += 1; return "recovered-local" })
+            XCTAssertEqual(route, "recovered-local")
+            XCTAssertEqual(waits, 1)
+        }
+    }
+
+    func testExplicitCloudAndBluetoothDoNotProbeLocalNetwork() async {
+        for mode: AirSIMConnectionMode in [.cloud, .bluetooth] {
+            let route: String? = await IncomingAnswerRouteResolver.localRoute(
+                mode: mode, cloudMediaAvailable: true, cloudMediaEnabled: true,
+                readyLocal: { XCTFail("Must respect explicit mode"); return "local" },
+                waitLocal: { XCTFail("Must respect explicit mode"); return "local" })
+            XCTAssertNil(route)
+        }
+    }
+
+    func testCancelledLocalProbeDoesNotStartRecoveryWait() async {
+        let task = Task { () -> String? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await IncomingAnswerRouteResolver.localRoute(
+                mode: .vowlan, cloudMediaAvailable: false, cloudMediaEnabled: false,
+                readyLocal: { XCTFail("Cancelled answer must not probe"); return "local" },
+                waitLocal: { XCTFail("Cancelled answer must not wait"); return "local" })
+        }
+        let route = await task.value
+        XCTAssertNil(route)
+    }
+}
+
+
+final class CallBrowsingStateTests: XCTestCase {
+    private func snapshot(_ uuid: UUID?, state: CallLifecycleState = .active,
+                          id: String = "call-a", generation: UInt64 = 1) -> CallLifecycleSnapshot {
+        .init(callID: id, callUUID: uuid, generation: generation, state: state,
+              source: .agent, timestamp: Date(), traceID: nil, failure: nil)
+    }
+
+    func testMinimizedCallSurvivesConnectingActiveAndRecordAliasUpdates() {
+        let uuid = UUID()
+        let connecting = snapshot(uuid, state: .connecting)
+        var browsing = CallBrowsingState()
+        browsing.minimize(sessionID: CallBrowsingState.sessionID(lifecycle: connecting, fallbackCallID: "local-a"))
+        let active = snapshot(uuid, id: "cloud-alias", generation: 2)
+        let key = CallBrowsingState.sessionID(lifecycle: active, fallbackCallID: "remote-a")
+        browsing.reconcile(sessionID: key)
+        XCTAssertTrue(browsing.isMinimized(sessionID: key), "Polling/reconciliation must not cover the SMS draft again")
+        browsing.restore()
+        XCTAssertFalse(browsing.isMinimized(sessionID: key))
+    }
+
+    func testNotificationCanMinimizeBeforeAppCallSurfaceIsPresented() {
+        // A system-managed call already has its lifecycle UUID, but the app
+        // record may not be restored until after the SMS notification opens it.
+        let live = snapshot(UUID())
+        let key = CallBrowsingState.sessionID(lifecycle: live, fallbackCallID: nil)
+        XCTAssertNotNil(key)
+        var browsing = CallBrowsingState()
+        browsing.minimize(sessionID: key)
+        let restored = CallBrowsingState.sessionID(lifecycle: live, fallbackCallID: "restored-cloud-record")
+        XCTAssertTrue(browsing.isMinimized(sessionID: restored))
+    }
+
+    func testNextCallWithReusedDeviceRecordIDIsNotMinimized() {
+        let first = CallBrowsingState.sessionID(lifecycle: snapshot(UUID()), fallbackCallID: "clcc-1")
+        let next = CallBrowsingState.sessionID(lifecycle: snapshot(UUID()), fallbackCallID: "clcc-1")
+        var browsing = CallBrowsingState()
+        browsing.minimize(sessionID: first)
+        XCTAssertFalse(browsing.isMinimized(sessionID: next))
+        browsing.reconcile(sessionID: next)
+        XCTAssertNil(browsing.minimizedSessionID)
+    }
+
+    func testEndingEndedAndIdleRemoveReturnToCallState() {
+        let uuid = UUID()
+        for phase in [CallLifecycleState.ending, .ended, .failed, .idle] {
+            var browsing = CallBrowsingState()
+            browsing.minimize(sessionID: CallBrowsingState.sessionID(lifecycle: snapshot(uuid), fallbackCallID: nil))
+            let terminalKey = CallBrowsingState.sessionID(lifecycle: snapshot(uuid, state: phase), fallbackCallID: nil)
+            XCTAssertNil(terminalKey)
+            browsing.reconcile(sessionID: terminalKey)
+            XCTAssertNil(browsing.minimizedSessionID)
+            XCTAssertFalse(browsing.isMinimized(sessionID: terminalKey))
+        }
+    }
+
+    func testOpeningSMSWhileIdleDoesNotSuppressFutureIncomingCall() {
+        var browsing = CallBrowsingState()
+        browsing.minimize(sessionID: CallBrowsingState.sessionID(lifecycle: .idle, fallbackCallID: nil))
+        let incoming = CallBrowsingState.sessionID(lifecycle: snapshot(UUID(), state: .ringing), fallbackCallID: "new-call")
+        XCTAssertFalse(browsing.isMinimized(sessionID: incoming))
+    }
+
+    func testUnsubmittedOutgoingRecordCanBeMinimizedWithoutSystemUUID() {
+        let key = CallBrowsingState.sessionID(lifecycle: .idle, fallbackCallID: "pending-outgoing")
+        var browsing = CallBrowsingState()
+        browsing.minimize(sessionID: key)
+        XCTAssertTrue(browsing.isMinimized(sessionID: key))
+        browsing.restore()
+        XCTAssertFalse(browsing.isMinimized(sessionID: key))
+    }
+}
+
+@MainActor
+final class IncomingCallerNameUpdateTests: XCTestCase {
+    private func call(number: String = "13800138000", name: String? = nil,
+                      virtual: Bool = false) throws -> IncomingVoIPCall {
+        var payload: [AnyHashable: Any] = ["event": "incoming_call", "call_id": UUID().uuidString,
+            "call_uuid": UUID().uuidString, "number": number]
+        if let name { payload["caller_name"] = name }
+        if virtual { payload["virtual_call"] = true; payload["tts_text"] = "测试" }
+        return try IncomingVoIPCall(userInfo: payload)
+    }
+
+    func testColdPushReportsBeforeLookupAndBuffersNameUntilReportSucceeds() async throws {
+        let incoming = try call(name: "13800138000")
+        let lookedUp = expectation(description: "contact lookup")
+        let completed = expectation(description: "report completed")
+        var reportDone: ((Error?) -> Void)?
+        var reports = 0, updates: [(UUID, CXCallUpdate)] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in
+                XCTAssertEqual(reports, 1, "Contacts must never delay the mandatory PushKit report")
+                lookedUp.fulfill()
+                return "测试联系人"
+            }, callerDetailsReporter: { updates.append(($0, $1)) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, update, done in
+            reports += 1; reportDone = done
+            XCTAssertEqual(update.localizedCallerName, "13800138000")
+        }) { _ in completed.fulfill() }
+        XCTAssertEqual(reports, 1)
+        await fulfillment(of: [lookedUp], timeout: 2)
+        XCTAssertTrue(updates.isEmpty)
+        reportDone?(nil)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates.first?.0, incoming.uuid)
+        XCTAssertEqual(updates.first?.1.localizedCallerName, "测试联系人")
+        XCTAssertEqual(updates.first?.1.remoteHandle?.value, incoming.number)
+        XCTAssertEqual(controller.currentIncomingPush?.number, incoming.number)
+        XCTAssertEqual(reports, 1, "Enrichment is an update, not a second incoming call")
+    }
+
+    func testLookupAfterReportUpdatesRingingCall() async throws {
+        let incoming = try call()
+        let started = expectation(description: "lookup started"), reported = expectation(description: "reported")
+        let updated = expectation(description: "updated")
+        var continuation: CheckedContinuation<String?, Never>?
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in
+                await withCheckedContinuation { continuation = $0; started.fulfill() }
+            }, callerDetailsReporter: { uuid, update in
+                XCTAssertEqual(uuid, incoming.uuid)
+                XCTAssertEqual(update.localizedCallerName, "来电姓名")
+                updated.fulfill()
+            })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [started, reported], timeout: 2)
+        continuation?.resume(returning: "来电姓名")
+        await fulfillment(of: [updated], timeout: 2)
+    }
+
+    func testModuleSyncEnrichesExistingCallAndNumberFallbackDoesNotEraseName() async throws {
+        let incoming = try call()
+        let reported = expectation(description: "reported")
+        var updates: [CXCallUpdate] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in updates.append(update) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        let now = Date()
+        let record = CallRecord(id: incoming.callID, index: 0, direction: "incoming", state: "incoming",
+                                number: incoming.number, startedAt: now, updatedAt: now, endedAt: nil, missed: false)
+        controller.synchronize(call: record, previous: nil, callerName: "本机联系人")
+        controller.synchronize(call: record, previous: nil, callerName: incoming.number)
+        controller.synchronize(call: record, previous: nil, callerName: "本机联系人")
+        XCTAssertEqual(updates.count, 1)
+        XCTAssertEqual(updates.first?.localizedCallerName, "本机联系人")
+        XCTAssertEqual(controller.currentSystemCallUUID, incoming.uuid)
+        var duplicateReported = false
+        controller.reportRequiredVoIPPush(incoming, systemReport: { uuid, update, done in
+            duplicateReported = true
+            XCTAssertEqual(uuid, incoming.uuid)
+            XCTAssertEqual(update.localizedCallerName, "本机联系人", "PushKit redelivery must preserve the resolved name")
+            done(nil)
+        }) { _ in }
+        XCTAssertTrue(duplicateReported)
+    }
+
+    func testLateResultCannotRenameEndedOrDifferentCall() async throws {
+        let first = try call(), second = try call(number: "13900139000")
+        var updates: [CXCallUpdate] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in updates.append(update) })
+        controller.setEnabled(true)
+        let reported = expectation(description: "first reported")
+        controller.reportIncomingPush(first, systemReport: { _, _, done in done(nil) }) { _ in reported.fulfill() }
+        await fulfillment(of: [reported], timeout: 2)
+        controller.setEnabled(false)
+        controller.updateIncomingCallerName("迟到姓名", uuid: first.uuid, number: first.number)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let next = expectation(description: "second reported")
+        controller.reportIncomingPush(second, systemReport: { _, _, done in done(nil) }) { _ in next.fulfill() }
+        await fulfillment(of: [next], timeout: 2)
+        controller.updateIncomingCallerName("上一通姓名", uuid: first.uuid, number: first.number)
+        controller.updateIncomingCallerName("错误号码", uuid: second.uuid, number: first.number)
+        XCTAssertTrue(updates.isEmpty)
+        XCTAssertEqual(controller.currentSystemCallUUID, second.uuid)
+    }
+
+    func testFocusFilteredCallDoesNotPublishNameUpdateOrRetryReport() async throws {
+        let incoming = try call(), completed = expectation(description: "filtered")
+        var reports = 0, updates = 0
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, _ in updates += 1 })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in
+            reports += 1
+            done(NSError(domain: CXErrorDomainIncomingCall,
+                code: CXErrorCodeIncomingCallError.Code.filteredByDoNotDisturb.rawValue))
+        }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("联系人", uuid: incoming.uuid, number: incoming.number)
+        XCTAssertEqual(reports, 1); XCTAssertEqual(updates, 0)
+        XCTAssertTrue(controller.suppressesInAppIncomingRingtone)
+    }
+
+    func testProvidedNameWithoutNumberRemainsVisibleOnFirstReport() throws {
+        let incoming = try IncomingVoIPCall(userInfo: ["event": "incoming_call",
+            "call_id": UUID().uuidString, "call_uuid": UUID().uuidString, "caller_name": "隐藏号码联系人"])
+        let controller = CallKitController(observesSystemCallbacks: false)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        var reported = false
+        controller.reportIncomingPush(incoming, systemReport: { _, update, _ in
+            reported = true
+            XCTAssertEqual(update.localizedCallerName, "隐藏号码联系人")
+        }) { _ in }
+        XCTAssertTrue(reported)
+    }
+
+    func testContactNameContainingPhoneNumberIsNotTreatedAsNumberFallback() async throws {
+        let incoming = try call(), completed = expectation(description: "reported")
+        var names: [String?] = []
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerDetailsReporter: { _, update in names.append(update.localizedCallerName) })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, _, done in done(nil) }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("客户13800138000", uuid: incoming.uuid, number: incoming.number)
+        controller.updateIncomingCallerName("+86 13800138000", uuid: incoming.uuid, number: incoming.number)
+        XCTAssertEqual(names.compactMap { $0 }, ["客户13800138000"])
+    }
+
+    func testVirtualCallKeepsTitleWithoutContactLookup() async throws {
+        let incoming = try call(name: "测试通知", virtual: true), completed = expectation(description: "reported")
+        let controller = CallKitController(observesSystemCallbacks: false,
+            callerNameResolver: { _ in XCTFail("Virtual titles are not phone numbers"); return "错误姓名" },
+            callerDetailsReporter: { _, _ in XCTFail("Virtual title must not be overwritten") })
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        controller.reportIncomingPush(incoming, systemReport: { _, update, done in
+            XCTAssertEqual(update.localizedCallerName, "测试通知"); done(nil)
+        }) { _ in completed.fulfill() }
+        await fulfillment(of: [completed], timeout: 2)
+        controller.updateIncomingCallerName("联系人", uuid: incoming.uuid, number: incoming.number)
+    }
+}
+
+@MainActor
+private final class ProviderResetHandlerProbe: CallKitActionHandling {
+    var reset: (() async -> Void)?
+    func callKitStart(number: String) async throws {}
+    func callKitAnswer(origin: CallAnswerOrigin) async throws {}
+    func callKitEnd() async throws {}
+    func callKitSetMuted(_ muted: Bool) async {}
+    func callKitPlayDTMF(_ digits: String) async throws {}
+    func callKitAudioSessionDidActivate() async {}
+    func callKitAudioSessionDidDeactivate() {}
+    func callKitProviderDidReset() async { await reset?() }
+    func callKitDidFail(_ message: String) {}
+}
+
+@MainActor
+final class CallKitProviderResetIdentityTests: XCTestCase {
+    private func incoming() throws -> IncomingVoIPCall {
+        try IncomingVoIPCall(userInfo: ["event": "incoming_call", "call_id": UUID().uuidString,
+            "call_uuid": UUID().uuidString, "number": "13800138000"])
+    }
+
+    func testResetAwaitCannotClearNewPendingIncomingReport() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = ProviderResetHandlerProbe()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let resetStarted = expectation(description: "reset suspended")
+        var resumeReset: CheckedContinuation<Void, Never>?
+        handler.reset = { await withCheckedContinuation { resumeReset = $0; resetStarted.fulfill() } }
+        let reset = Task { await controller.handleProviderReset() }
+        await fulfillment(of: [resetStarted], timeout: 2)
+        let call = try incoming(), completed = expectation(description: "new incoming report succeeds")
+        var reportDone: ((Error?) -> Void)?
+        var completions = 0
+        controller.reportIncomingPush(call, systemReport: { _, _, done in reportDone = done }) { error in
+            completions += 1; XCTAssertNil(error); completed.fulfill()
+        }
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        resumeReset?.resume(); await reset.value
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertEqual(completions, 0, "Old reset must not fail a newly pending system report")
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        reportDone?(nil)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertEqual(controller.incomingSystemReportState, "reported")
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testResetAwaitCannotClearNewSuccessfullyReportedCall() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        let handler = ProviderResetHandlerProbe()
+        controller.handler = handler; controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let started = expectation(description: "reset suspended")
+        var resumeReset: CheckedContinuation<Void, Never>?
+        handler.reset = { await withCheckedContinuation { resumeReset = $0; started.fulfill() } }
+        let reset = Task { await controller.handleProviderReset() }
+        await fulfillment(of: [started], timeout: 2)
+        let call = try incoming(), reported = expectation(description: "new call reported")
+        controller.reportIncomingPush(call, systemReport: { _, _, done in done(nil) }) { error in
+            XCTAssertNil(error); reported.fulfill()
+        }
+        await fulfillment(of: [reported], timeout: 2)
+        resumeReset?.resume(); await reset.value
+        XCTAssertEqual(controller.currentSystemCallUUID, call.uuid)
+        XCTAssertTrue(controller.managesCurrentCall)
+        XCTAssertEqual(controller.incomingSystemReportState, "reported")
+    }
+
+    func testResetStillClearsOriginalPendingCallAndRejectsLateCallback() async throws {
+        let controller = CallKitController(observesSystemCallbacks: false)
+        controller.setEnabled(true)
+        defer { controller.setEnabled(false) }
+        let call = try incoming(), completed = expectation(description: "original call retired")
+        var reportDone: ((Error?) -> Void)?
+        controller.reportIncomingPush(call, systemReport: { _, _, done in reportDone = done }) { error in
+            XCTAssertNotNil(error); completed.fulfill()
+        }
+        XCTAssertEqual(controller.incomingSystemReportState, "pending")
+        await controller.handleProviderReset()
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertNil(controller.currentSystemCallUUID)
+        XCTAssertEqual(controller.incomingSystemReportState, "not_requested")
+        reportDone?(nil)
+        await Task.yield()
+        XCTAssertNil(controller.currentSystemCallUUID)
+        XCTAssertFalse(controller.managesCurrentCall)
+    }
+}
+
+
+@MainActor
+final class AppStoreUpdateChannelTests: XCTestCase {
+    func testStoreBuildNeverQueriesExternalIPAReleases() async {
+        let defaults = UserDefaults(suiteName: "store-update-test-" + UUID().uuidString)!
+        let updates = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 209,
+            permitsExternalUpdates: false, fetch: { XCTFail("Store builds must not fetch side-load IPA metadata"); return [] })
+        let background = await updates.check(manual: false)
+        XCTAssertNil(background)
+        let manual = await updates.check(manual: true)
+        XCTAssertNil(manual?.candidate)
+        XCTAssertTrue(manual?.message.contains("App Store") == true)
+    }
+}
+
+@MainActor
+final class DistributionResourcesTests: XCTestCase {
+    func testExplicitChannelAndLegacyDefaults() {
+        XCTAssertTrue(AppUpdateChannel.isAppStoreDistribution(channel: "appstore"))
+        for value: String? in [nil, "", "sideload", "$(AIRSIM_DISTRIBUTION_CHANNEL)"] {
+            XCTAssertFalse(AppUpdateChannel.isAppStoreDistribution(channel: value))
+        }
+    }
+
+    func testSideloadStillFetchesExternalReleaseMetadata() async {
+        let suite = "sideload-policy-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var fetched = false
+        let updates = AppUpdateController(defaults: defaults, installed: "0.9.8", build: 208,
+            permitsExternalUpdates: true, fetch: { fetched = true; return [] })
+        _ = await updates.check(manual: true)
+        XCTAssertTrue(fetched)
+        XCTAssertNotNil(defaults.object(forKey: "airsim.app-update.attempt"))
+    }
+
+    func testMainBundleContainsPrivacyReasonsAndLicense() throws {
+        let manifest = try XCTUnwrap(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
+        let data = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: manifest),
+            format: nil) as? [String: Any])
+        XCTAssertEqual(data["NSPrivacyTracking"] as? Bool, false)
+        let categories = try XCTUnwrap(data["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let names = Set(categories.compactMap { $0["NSPrivacyAccessedAPIType"] as? String })
+        XCTAssertTrue(names.contains("NSPrivacyAccessedAPICategoryUserDefaults"))
+        XCTAssertTrue(names.contains("NSPrivacyAccessedAPICategorySystemBootTime"))
+        let license = try XCTUnwrap(Bundle.main.url(forResource: "AirSIM-Licenses", withExtension: "txt"))
+        XCTAssertFalse(try String(contentsOf: license, encoding: .utf8).isEmpty)
     }
 }

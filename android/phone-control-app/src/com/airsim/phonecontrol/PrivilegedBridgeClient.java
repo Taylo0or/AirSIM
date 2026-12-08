@@ -64,6 +64,10 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
         return transact(PrivilegedBridgeProtocol.TRANSACTION_AUDIO_SNAPSHOT, false, false);
     }
 
+    @Override public void renewIsolationLease() throws RemoteException {
+        transact(PrivilegedBridgeProtocol.TRANSACTION_RENEW_ISOLATION_LEASE, false, false);
+    }
+
     String ensureDialerRole() throws RemoteException {
         return transact(PrivilegedBridgeProtocol.TRANSACTION_ENSURE_DIALER_ROLE, false, false);
     }
@@ -94,6 +98,23 @@ final class PrivilegedBridgeClient implements PrivilegedBridgeCoordinator.Transp
             reply.readException();
             try { return Integer.parseInt(reply.readString()); }
             catch (RuntimeException error) { return -1; }
+        } finally { reply.recycle(); data.recycle(); }
+    }
+
+    DefaultCallAccount.SIMMetadata resolveSIMMetadata(String key) throws RemoteException {
+        Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(PrivilegedBridgeProtocol.DESCRIPTOR);
+            data.writeString(key);
+            if (!binder.transact(PrivilegedBridgeProtocol.TRANSACTION_RESOLVE_SIM_METADATA, data, reply, 0)) return null;
+            reply.readException();
+            try {
+                org.json.JSONObject value = new org.json.JSONObject(reply.readString());
+                var metadata = new DefaultCallAccount.SIMMetadata(value.optInt("sub_id", -1),
+                        value.optInt("slot_index", -1), value.optString("carrier_name", ""),
+                        value.optBoolean("is_embedded", false), value.optBoolean("is_default_voice", false));
+                return metadata.valid() ? metadata : null;
+            } catch (org.json.JSONException | RuntimeException error) { return null; }
         } finally { reply.recycle(); data.recycle(); }
     }
 

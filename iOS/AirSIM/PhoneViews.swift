@@ -4,7 +4,6 @@ import UIKit
 import LinkPresentation
 import PhotosUI
 import UniformTypeIdentifiers
-import ContactsUI
 
 enum DialPadPasteSanitizer {
     static func sanitize(_ value: String) -> String {
@@ -166,20 +165,630 @@ struct DialPadTransportPresentation: Equatable {
     }
 }
 
-/// Wide windows (iPad, landscape) put the call surface in two columns.
+enum DialPadAgentSection: Equatable {
+    case current, selection, bluetooth, none
+
+    static func make(mode: AirSIMConnectionMode, hasCurrent: Bool, pairedCount: Int) -> Self {
+        if hasCurrent { return .current }
+        if pairedCount > 0 { return .selection }
+        if mode == .bluetooth { return .bluetooth }
+        return .none
+    }
+}
+
+private enum PhoneListMetrics {
+    static let rowHeight: CGFloat = 74
+    static let avatarSize: CGFloat = 50
+    static let horizontalInset: CGFloat = 16
+    static let avatarSpacing: CGFloat = 11
+    static let trailingSpacing: CGFloat = 8
+    static let timeColumnWidth: CGFloat = 76
+    static let actionSize: CGFloat = 44
+    static let separatorLeading: CGFloat = horizontalInset + avatarSize + avatarSpacing
+}
+
+/// Window-based rules: regular-width phones and resizable windows are not iPads.
+/// Keep two usable columns; accessibility sizes retain a scrollable single column.
 enum PhoneWindowLayout {
     static func usesTwoColumns(_ size: CGSize, accessibilitySize: Bool) -> Bool {
         !accessibilitySize && size.width >= 700 && size.height >= 280
     }
 }
 
-// MARK: - 按键音
+struct DialPadLayoutMetrics {
+    let keySize: CGFloat
+    let keySpacing: CGFloat
+    let rowSpacing: CGFloat
+    let sectionSpacing: CGFloat
+    let verticalPadding: CGFloat
+    let numberFontSize: CGFloat
+    let numberHeight: CGFloat
+    let contactHeight: CGFloat
+
+    var keypadWidth: CGFloat { keySize * 3 + keySpacing * 2 }
+    var digitFontSize: CGFloat { min(31, max(23, keySize * 0.34)) }
+    var letterFontSize: CGFloat { min(10, max(8, keySize * 0.115)) }
+    var callIconSize: CGFloat { min(30, max(23, keySize * 0.33)) }
+    var deleteIconSize: CGFloat { min(24, max(19, keySize * 0.27)) }
+
+    init(availableHeight: CGFloat, availableWidth: CGFloat, compactWidth: Bool, twoColumns: Bool = false) {
+        let compactHeight = availableHeight < 700
+        let desiredKeySize: CGFloat = compactWidth ? 84 : 90
+        let desiredKeySpacing: CGFloat = compactWidth ? 28 : 34
+        let reservedHeight: CGFloat = twoColumns ? 64 : (compactHeight ? 205 : 220)
+        let verticalKeySize = (availableHeight - reservedHeight) / 5
+        let contentWidth = min(520, max(0, availableWidth - 32))
+        let horizontalKeySize = (contentWidth - desiredKeySpacing * 2) / 3
+
+        keySize = min(desiredKeySize, max(twoColumns ? 44 : 56, min(verticalKeySize, horizontalKeySize)))
+        keySpacing = min(
+            desiredKeySpacing,
+            max(14, (contentWidth - keySize * 3) / 2)
+        )
+        rowSpacing = compactHeight ? 8 : (compactWidth ? 12 : 16)
+        sectionSpacing = compactHeight ? 8 : (compactWidth ? 12 : 16)
+        verticalPadding = compactHeight ? 6 : 10
+        numberFontSize = compactHeight ? 32 : (compactWidth ? 36 : 42)
+        numberHeight = compactHeight ? 40 : 46
+        contactHeight = compactHeight ? 18 : 20
+    }
+}
+
+// MARK: - 拨号
+
+struct DialPadView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var deleteRepeatTask: Task<Void, Never>?
+    @State private var zeroWasLongPressed = false
+    @State private var pairedAgentListPresentation: PairedAgentListPresentation?
+
+    private let rows = [
+        [("1", ""), ("2", "ABC"), ("3", "DEF")],
+        [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
+        [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
+        [("*", ""), ("0", "+"), ("#", "")],
+    ]
+
+    private var matchedName: String? {
+        model.contacts.contact(for: model.numberInput)?.name
+    }
+
+    private var isCompact: Bool { horizontalSizeClass == .compact }
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { proxy in
+                let twoColumns = PhoneWindowLayout.usesTwoColumns(proxy.size,
+                    accessibilitySize: dynamicTypeSize.isAccessibilitySize)
+                let layout = twoColumns
+                    ? AnyLayout(HStackLayout(alignment: .center, spacing: 32))
+                    : AnyLayout(VStackLayout(spacing: 12))
+                let metrics = DialPadLayoutMetrics(
+                    availableHeight: proxy.size.height,
+                    availableWidth: twoColumns ? (proxy.size.width - 64) / 2 : proxy.size.width,
+                    compactWidth: isCompact,
+                    twoColumns: twoColumns
+                )
+                let pairedAgents = model.pairedAndroidAgents
+                let currentAgent = pairedAgents.first(where: \.isCurrent)
+                let agentSection = DialPadAgentSection.make(mode: ConnectionModePreference.selected(),
+                    hasCurrent: currentAgent != nil, pairedCount: pairedAgents.count)
+
+                ScrollView {
+                    layout {
+                        VStack(spacing: metrics.sectionSpacing) {
+                            VStack(spacing: 2) {
+                                Text(model.numberInput.isEmpty ? L10n.t("输入号码") : model.numberInput)
+                                    .font(
+                                        .system(
+                                            size: metrics.numberFontSize,
+                                            weight: .light,
+                                            design: .rounded
+                                        )
+                                    )
+                                    .monospacedDigit()
+                                    .foregroundStyle(model.numberInput.isEmpty ? .secondary : .primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.45)
+                                    .frame(minHeight: metrics.numberHeight)
+                                    .accessibilityIdentifier("dialpad.number")
+
+                                Text(matchedName ?? " ")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.green)
+                                    .frame(minHeight: metrics.contactHeight)
+
+                            }
+                            .padding(.horizontal, 12)
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = model.numberInput
+                                } label: {
+                                    Label("复制号码", systemImage: "doc.on.doc")
+                                }
+                                .disabled(model.numberInput.isEmpty)
+                                Button {
+                                    guard let raw = UIPasteboard.general.string else { return }
+                                    model.numberInput = DialPadPasteSanitizer.sanitize(raw)
+                                } label: {
+                                    Label("粘贴号码", systemImage: "doc.on.clipboard")
+                                }
+                            }
+
+                            if agentSection == .current, let currentAgent {
+                                DialPadCurrentAgentCard(
+                                    agent: currentAgent,
+                                    agentCount: pairedAgents.count,
+                                    cloudModeEnabled: CloudModePreference.isEnabled(),
+                                    simSlots: model.simSlots(for: currentAgent.id),
+                                    selectedSIMSlotID: model.selectedSIMSlotID(for: currentAgent.id),
+                                    selectSIMSlot: { slot in
+                                        model.selectSIMSlot(slot.id, for: currentAgent.id)
+                                    }
+                                ) {
+                                    pairedAgentListPresentation = PairedAgentListPresentation()
+                                }
+                            } else if agentSection == .bluetooth {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "wave.3.right")
+                                        .foregroundStyle(model.voble.state == .ready ? .green : .orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("VoBLE 蓝牙模式")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text(
+                                            model.voble.state == .ready
+                                                ? "已认证 · 通话不经过 Relay"
+                                                : "等待 Android 蓝牙 Agent"
+                                        )
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(model.voble.state == .ready ? "在线" : "连接中")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(model.voble.state == .ready ? .green : .orange)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    .thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            } else if agentSection == .selection {
+                                Button {
+                                    pairedAgentListPresentation = PairedAgentListPresentation()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(
+                                            systemName: ConnectionModePreference.selected() == .bluetooth
+                                                ? "wave.3.right" : "smartphone"
+                                        )
+                                        .foregroundStyle(.secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("已配对 Android Agent · \(pairedAgents.count)")
+                                                .font(.subheadline.weight(.semibold))
+                                            Text(pairedAgents.count > 1 ? "请选择拨号设备" : "选择设备并检查拨号链路")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        .thinMaterial,
+                                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("dial-pad-device-selector")
+                            }
+
+                        }
+                        .frame(maxWidth: twoColumns ? 420 : 520)
+
+                        VStack(spacing: metrics.sectionSpacing) {
+                            dialKeyGrid(metrics: metrics)
+                            dialActions(metrics: metrics)
+                        }
+                    }
+                    .frame(maxWidth: twoColumns ? 1000 : 520)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, metrics.verticalPadding)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollDisabled(true)
+                .scrollIndicators(.hidden)
+            }
+            .background(PhoneBackdrop())
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(item: $pairedAgentListPresentation) { _ in
+                PairedAndroidAgentsView(
+                    agents: model.pairedAndroidAgents,
+                    cloudModeEnabled: CloudModePreference.isEnabled(),
+                    selectAgent: { agentID in
+                        model.bindAndroidAgent(agentID)
+                    }
+                )
+            }
+            .onDisappear(perform: stopRepeatingDelete)
+        }
+    }
+
+    @ViewBuilder
+    private func dialKeyGrid(metrics: DialPadLayoutMetrics) -> some View {
+        if #available(iOS 26.0, *) {
+            // 融合距离必须明显小于按键的真实间距，否则 Liquid Glass 会把相邻圆键吸成一体。
+            GlassEffectContainer(spacing: 6) {
+                dialKeyRows(metrics: metrics)
+            }
+        } else {
+            dialKeyRows(metrics: metrics)
+        }
+    }
+
+    private func dialKeyRows(metrics: DialPadLayoutMetrics) -> some View {
+        VStack(spacing: metrics.rowSpacing) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: metrics.keySpacing) {
+                    ForEach(row, id: \.0) { digit, letters in
+                        dialKey(digit: digit, letters: letters, metrics: metrics)
+                    }
+                }
+            }
+        }
+        .frame(width: metrics.keypadWidth)
+    }
+
+    private func dialActions(metrics: DialPadLayoutMetrics) -> some View {
+        HStack(spacing: metrics.keySpacing) {
+            Button(action: clearNumber) {
+                Text(L10n.t("清空"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: metrics.keySize, height: metrics.keySize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.numberInput.isEmpty)
+            .opacity(model.numberInput.isEmpty ? 0.4 : 1)
+            .accessibilityLabel(L10n.t("清空号码"))
+            .accessibilityIdentifier("dialpad.clear")
+            Button {
+                Task { await model.dial() }
+            } label: {
+                Circle()
+                    .fill(.green)
+                    .frame(width: metrics.keySize, height: metrics.keySize)
+                    .overlay {
+                        Image(systemName: "phone.fill")
+                            .font(.system(size: metrics.callIconSize, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(
+                model.numberInput.isEmpty
+                    || model.isBusy
+                    || !model.canStartOutgoingCommand
+            )
+            .opacity(model.numberInput.isEmpty || !model.canStartOutgoingCommand ? 0.4 : 1)
+
+            Image(systemName: "delete.left")
+                .font(.system(size: metrics.deleteIconSize))
+                .foregroundStyle(.secondary)
+                .frame(width: metrics.keySize, height: metrics.keySize)
+                .contentShape(Rectangle())
+                .gesture(deleteGesture)
+                .allowsHitTesting(!model.numberInput.isEmpty)
+                .opacity(model.numberInput.isEmpty ? 0.4 : 1)
+                .accessibilityLabel(L10n.t("删除"))
+                .accessibilityHint(L10n.t("轻点删除一位，长按连续删除"))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { deleteLastDigit() }
+                .accessibilityAction(named: Text(L10n.t("清空号码"))) { clearNumber() }
+        }
+        .frame(width: metrics.keypadWidth)
+    }
+
+    private func clearNumber() {
+        stopRepeatingDelete()
+        model.numberInput = ""
+    }
+
+    private func deleteLastDigit() {
+        guard !model.numberInput.isEmpty else { return }
+        model.numberInput = DialPadDeletePolicy.removingLast(from: model.numberInput)
+    }
+
+    private func beginDeleting() {
+        guard deleteRepeatTask == nil, !model.numberInput.isEmpty else { return }
+        deleteLastDigit()
+        deleteRepeatTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            while !Task.isCancelled, !model.numberInput.isEmpty {
+                deleteLastDigit()
+                try? await Task.sleep(for: .milliseconds(90))
+            }
+            deleteRepeatTask = nil
+        }
+    }
+
+    private func stopRepeatingDelete() {
+        deleteRepeatTask?.cancel()
+        deleteRepeatTask = nil
+    }
+
+    private var deleteGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { _ in beginDeleting() }
+            .onEnded { _ in stopRepeatingDelete() }
+    }
+
+    @ViewBuilder
+    private func dialKey(
+        digit: String,
+        letters: String,
+        metrics: DialPadLayoutMetrics
+    ) -> some View {
+        Button {
+            guard !(digit == "0" && zeroWasLongPressed) else {
+                zeroWasLongPressed = false
+                return
+            }
+            model.numberInput.append(digit)
+        } label: {
+            VStack(spacing: 0) {
+                Text(digit)
+                    .font(.system(size: metrics.digitFontSize, weight: .regular, design: .rounded))
+                Text(letters)
+                    .font(.system(size: metrics.letterFontSize, weight: .semibold))
+                    .tracking(1.4)
+            }
+            .foregroundStyle(.primary)
+            .frame(width: metrics.keySize, height: metrics.keySize)
+            .dialKeySurface()
+            .contentShape(Circle())
+        }
+        .buttonStyle(DialToneButtonStyle(digit: digit, enabled: !model.isMuted && !model.callLifecycleSnapshot.state.representsCall))
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                if digit == "0" {
+                    zeroWasLongPressed = true
+                    model.numberInput.append("+")
+                }
+            }
+        )
+        .accessibilityLabel(letters.isEmpty ? digit : "\(digit) \(letters)")
+    }
+}
+
+private struct PairedAgentListPresentation: Identifiable {
+    let id = "paired-android-agents"
+}
+
+private struct DialPadCurrentAgentCard: View {
+    let agent: AndroidAgentPresentation
+    let agentCount: Int
+    let cloudModeEnabled: Bool
+    let simSlots: [AndroidSIMSlot]
+    let selectedSIMSlotID: String?
+    let selectSIMSlot: (AndroidSIMSlot) -> Void
+    let showAll: () -> Void
+
+    private var selectedSlot: AndroidSIMSlot? {
+        simSlots.first { $0.id == selectedSIMSlotID }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "smartphone")
+                    .font(.headline)
+                    .foregroundStyle(.green)
+                    .frame(width: 34, height: 34)
+                    .background(Color.green.opacity(0.12), in: Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(agent.deviceName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text("当前")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.12), in: Capsule())
+                    }
+                    Text(agent.phoneNumber ?? "号码未提供")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if agentCount > 1 {
+                    Button("全部 \(agentCount)", action: showAll)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            HStack(spacing: 8) {
+                AgentTransportPill(title: "VoWLAN", online: agent.vowlanOnline, enabled: true)
+                AgentTransportPill(title: "VoBLE", online: agent.bluetoothOnline, enabled: true)
+                AgentTransportPill(title: "云端", online: agent.cloudOnline, enabled: cloudModeEnabled, lastConfirmed: true)
+                Spacer(minLength: 0)
+                Text(agent.agentKindTitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Keep explicit reselection available after a SIM/account change,
+            // including a single-card device with a stale saved selection.
+            if !simSlots.isEmpty {
+                Divider().overlay(Color.primary.opacity(0.08))
+                if selectedSlot == nil {
+                    Text("原通话卡已变更，请重新选择下面的通话卡。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                CompactSIMPicker(slots: simSlots, selectedID: selectedSIMSlotID, select: selectSIMSlot) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "simcard.2")
+                            .font(.caption)
+                        Text(selectedSlot?.displayName ?? "选择通话卡")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(.blue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("dial-pad-sim-slot")
+                .accessibilityLabel("拨号使用的 SIM 卡槽")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 0.5)
+        }
+    }
+}
+
+private struct AgentTransportPill: View {
+    let title: String
+    let online: Bool
+    let enabled: Bool
+    let lastConfirmed: Bool
+
+    init(title: String, online: Bool, enabled: Bool, lastConfirmed: Bool = false) {
+        self.title = title; self.online = online; self.enabled = enabled
+        self.lastConfirmed = lastConfirmed
+    }
+
+    private var statusText: String {
+        if !enabled { return "关闭" }
+        if !online { return "离线" }
+        return lastConfirmed ? "上次在线" : "在线"
+    }
+
+    private var color: Color { !enabled ? .secondary : (online ? .green : .secondary) }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text("\(title) \(statusText)")
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.1), in: Capsule())
+    }
+}
+
+private struct PairedAndroidAgentsView: View {
+    @Environment(\.dismiss) private var dismiss
+    let agents: [AndroidAgentPresentation]
+    let cloudModeEnabled: Bool
+    let selectAgent: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List(agents) { agent in
+                Button {
+                    selectAgent(agent.id)
+                } label: {
+                    VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agent.deviceName)
+                                .font(.headline)
+                            Text(agent.phoneNumber ?? "号码未提供")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                            Image(systemName: agent.isCurrent ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(agent.isCurrent ? .green : .secondary)
+                    }
+                    HStack(spacing: 8) {
+                        AgentTransportPill(title: "VoWLAN", online: agent.vowlanOnline, enabled: true)
+                        AgentTransportPill(title: "VoBLE", online: agent.bluetoothOnline, enabled: true)
+                        AgentTransportPill(title: "云端", online: agent.cloudOnline, enabled: cloudModeEnabled, lastConfirmed: true)
+                        Spacer()
+                        Text(agent.agentKindTitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    }
+                    .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+            }
+            .overlay {
+                if agents.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "smartphone.slash")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.secondary)
+                        Text("暂无已配对 Android Agent")
+                            .font(.headline)
+                    }
+                }
+            }
+            .navigationTitle("已配对 Android Agent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.t("完成")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct DialToneButtonStyle: ButtonStyle {
+    let digit: String
+    let enabled: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed && enabled { LocalDialTone.shared.start(digit) }
+                else { LocalDialTone.shared.stop(respectingMinimum: true) }
+            }.onChange(of: enabled) { value in
+                if !value { LocalDialTone.shared.stop() }
+            }.onDisappear { LocalDialTone.shared.stop() }
+    }
+}
 
 enum DialToneTiming {
     static let minimumDuration: TimeInterval = 0.16
     static func releaseDelay(held: TimeInterval) -> TimeInterval { max(0, minimumDuration - max(0, held)) }
 }
 
+/// Internal for the fork's shell keypad (WarmKeypad).
 @MainActor final class LocalDialTone {
     static let shared = LocalDialTone()
     private var player: AVAudioPlayer?
@@ -222,12 +831,535 @@ enum DialToneTiming {
     }
 }
 
+// MARK: - 最近通话
+
+struct RecentsView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var contacts: ContactStore
+    let onCall: (CallRecord) -> Void
+    let onMessage: (String) -> Void
+    @State private var pendingDeletion: Set<String> = []
+    @State private var confirmingDeletion = false
+    @State private var searchText = ""
+    @State private var missedOnly = false
+    private var groups: [RecentCallGroup] {
+        RecentCallGroup.grouped(model.callHistory.filter { !missedOnly || ($0.direction == "incoming" && $0.missed) }).filter { group in
+            group.records.contains { PhoneContentSearch.numberMatches($0.number, query: searchText) }
+        }
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Picker("通话记录筛选", selection: $missedOnly) {
+                    Text(L10n.t("全部")).tag(false)
+                    Text(L10n.t("未接来电")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(.init(top: 8, leading: PhoneListMetrics.horizontalInset,
+                                     bottom: 12, trailing: PhoneListMetrics.horizontalInset))
+                .accessibilityIdentifier("recents.filter")
+
+                if groups.isEmpty {
+                    EmptyStateView(title: searchText.isEmpty ? (missedOnly ? "暂无未接来电" : L10n.t("暂无通话记录")) : "未找到匹配号码",
+                                   systemImage: searchText.isEmpty ? (missedOnly ? "phone.badge.checkmark" : "phone.arrow.up.right") : "magnifyingglass")
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                ForEach(groups) { group in
+                    let line = model.recentCallSIMPresentation(for: group.latest)
+                    NavigationLink {
+                        detail(group.id)
+                    } label: {
+                        HStack(spacing: PhoneListMetrics.avatarSpacing) {
+                            InitialAvatar(name: contacts.displayName(for: group.latest.number),
+                                photoData: group.latest.number.flatMap { contacts.contact(for: $0)?.photoData },
+                                fallbackContent: RecentAvatarPolicy.content(contactName: group.latest.number.flatMap { contacts.contact(for: $0)?.name }),
+                                size: PhoneListMetrics.avatarSize)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(contacts.displayName(for: group.latest.number))
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(group.latest.missed ? Color.red : Color.primary)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text(group.latest.startedAt, format: .dateTime.month(.abbreviated).day())
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
+                                        .accessibilityLabel(Text(group.latest.startedAt, style: .date))
+                                }
+                                Text(line.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                Text([line.deviceName, PhoneRegionLookup.infoLine(number: group.latest.number, slotIndex: nil)]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text([L10n.t(group.latest.missed ? "未接" : group.latest.direction == "incoming" ? "呼入" : "呼出"),
+                                          String(format: L10n.t("%d 次通话"), group.records.count)].joined(separator: " · "))
+                                        .foregroundStyle(.secondary)
+                                    if group.records.contains(where: { model.unseenMissedCallIDs.contains($0.id) }) {
+                                        Text("未查看").foregroundStyle(.red)
+                                    }
+                                }
+                                .font(.caption2)
+                                .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(minHeight: PhoneListMetrics.rowHeight)
+
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(.init(top: 0, leading: PhoneListMetrics.horizontalInset,
+                                         bottom: 0, trailing: PhoneListMetrics.horizontalInset))
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in PhoneListMetrics.separatorLeading }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        if group.records.contains(where: { model.unseenMissedCallIDs.contains($0.id) }) {
+                            Button { model.markMissedCallsSeen(group.records) } label: { Label("标为已读", systemImage: "checkmark") }
+                        }
+                    }
+                    .swipeActions(allowsFullSwipe: false) {
+                        Button(role: .destructive) { pendingDeletion = RecentCallGroup.grouped(model.callHistory).first { $0.id == group.id }?.recordIDs ?? group.recordIDs; confirmingDeletion = true } label: { Label("删除全部记录", systemImage: "trash") }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, PhoneListMetrics.rowHeight)
+            .background(PhoneBackdrop())
+            .navigationTitle(L10n.t("最近通话"))
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: L10n.t("搜索号码"))
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { model.markMissedCallsSeen() } label: {
+                        Image(systemName: "checkmark.circle")
+                    }
+                        .accessibilityLabel("将全部未接来电标为已读")
+                        .accessibilityIdentifier("recents.markAllSeen")
+                        .disabled(model.unseenMissedCallIDs.isEmpty)
+                }
+            }
+            .confirmationDialog("删除该号码的全部本机通话记录？", isPresented: $confirmingDeletion, titleVisibility: .visible) {
+                Button("删除 \(pendingDeletion.count) 条记录", role: .destructive) {
+                    model.deleteCallHistory(ids: pendingDeletion)
+                    pendingDeletion = []
+                }
+            } message: { Text("仅删除此 iPhone 的 AirSIM 历史，不操作安卓系统记录。") }
+        }
+    }
+    private func quickAction(_ title: String, _ symbol: String) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: symbol).font(.title3)
+            Text(title).font(.subheadline).fixedSize(horizontal: true, vertical: true)
+        }.frame(maxWidth: .infinity, minHeight: 52)
+    }
+    @ViewBuilder private func detail(_ id: String) -> some View {
+        let records = RecentCallGroup.grouped(model.callHistory).first { $0.id == id }?.records ?? []
+        List {
+            if let first = records.first {
+                let line = model.recentCallSIMPresentation(for: first)
+                Section {
+                    VStack(spacing: 10) {
+                        Text(contacts.displayName(for: first.number)).font(.title2.bold()).multilineTextAlignment(.center)
+                        if let number = first.number { Text(number).font(.body.monospacedDigit()).textSelection(.enabled) }
+                        Label(line.title, systemImage: "simcard")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Text("最近一次使用：\(line.deviceName)").font(.caption).foregroundStyle(.secondary)
+                        if let info = PhoneRegionLookup.infoLine(number: first.number, slotIndex: nil) {
+                            Label(info, systemImage: "mappin.and.ellipse")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Text("\(records.count) 次通话").font(.subheadline).foregroundStyle(.secondary)
+                        if let number = RecentCallDialPolicy.numberToDial(first.number) {
+                            HStack(spacing: 12) {
+                                Button { onCall(first) } label: { quickAction("呼出", "phone.fill") }
+                                Button { onMessage(number) } label: { quickAction("短信", "message.fill") }
+                                Button { UIPasteboard.general.string = RecentCallGroup.normalizedNumber(number) ?? number } label: { quickAction("复制", "doc.on.doc") }
+                            }.buttonStyle(.bordered).controlSize(.regular)
+                        }
+                    }.frame(maxWidth: .infinity).padding(.vertical, 12)
+                }
+                Section("通话时间轴") {
+                    ForEach(records) { call in
+                        let line = model.recentCallSIMPresentation(for: call)
+                        HStack(alignment: .top, spacing: 14) {
+                            Image(systemName: call.missed ? "phone.badge.xmark" : call.direction == "incoming" ? "phone.arrow.down.left" : "phone.arrow.up.right")
+                                .foregroundStyle(call.missed ? Color.red : Color.accentColor).frame(width: 30, height: 44)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(call.missed ? "未接来电" : call.direction == "incoming" ? "呼入" : "呼出").font(.headline)
+                                Text(call.startedAt.formatted(date: .abbreviated, time: .standard)).foregroundStyle(.secondary)
+                                Label(line.title, systemImage: "simcard")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("recent-call-line-\(call.id)")
+                                Text(line.deviceName).font(.caption).foregroundStyle(.secondary)
+                                if call.missed { Text("未接通").font(.caption).foregroundStyle(.red) }
+                                else if let duration = call.connectedDuration { Text("通话时长 \(Int(duration) / 60) 分 \(Int(duration) % 60) 秒").font(.caption).foregroundStyle(.secondary) }
+                                else { Text("通话时长未记录").font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }.padding(.vertical, 5)
+                    }
+                }
+            } else { Text("记录已删除").foregroundStyle(.secondary) }
+        }
+        .listStyle(.insetGrouped).scrollContentBackground(.hidden).background(PhoneBackdrop())
+        .navigationTitle("通话详情")
+        .onAppear { model.markMissedCallsSeen(records) }.navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 // MARK: - 短信
+
+struct SMSConversationListState {
+    var searchText = ""
+    var showingComposer = false
+    var showingClearConfirmation = false
+    var editMode: EditMode = .inactive
+    var selectedConversations: Set<String> = []
+    var pendingDeletion: Set<String> = []
+    var showingDeleteConfirmation = false
+
+    mutating func requestDelete(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        pendingDeletion = ids
+        showingDeleteConfirmation = true
+    }
+}
+
+/// The TabView root owns the navigation bar; the list and toolbar share only
+/// presentation state so the title/actions cannot be swallowed by the tab.
+struct SMSConversationListToolbar: ToolbarContent {
+    @EnvironmentObject private var model: AppModel
+    @Binding var state: SMSConversationListState
+
+    var body: some ToolbarContent {
+        ToolbarItem(id: "sms-navigation-leading", placement: .topBarLeading) {
+            SMSCompactActionsMenu(menu: actionsMenu)
+                .frame(width: 44, height: 44)
+
+        }
+        phoneMorphingToolbarItem(placement: .topBarTrailing, id: "top-action-trailing-primary") {
+            Button { state.showingComposer = true } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .accessibilityLabel(L10n.t("新信息"))
+            .accessibilityIdentifier("sms-compose")
+        }
+    }
+    private var actionsMenu: UIMenu {
+        let toggle = UIAction(title: L10n.t(state.editMode.isEditing ? "完成选择" : "选择会话"),
+                              image: UIImage(systemName: "checkmark.circle")) { _ in
+            state.editMode = state.editMode.isEditing ? .inactive : .active
+            state.selectedConversations = []
+        }
+        let refresh = UIAction(title: L10n.t("刷新短信"), image: UIImage(systemName: "arrow.clockwise")) { _ in
+            Task { await model.refreshMessages() }
+        }
+        let markRead = UIAction(title: L10n.t("全部已读"), image: UIImage(systemName: "checkmark.circle"),
+                                attributes: model.unreadMessageIDs.isEmpty ? [.disabled] : []) { _ in
+            model.markMessagesRead(model.messages)
+        }
+        var management: [UIMenuElement] = []
+        if state.editMode.isEditing {
+            management.append(UIAction(title: L10n.t("删除所选会话"), image: UIImage(systemName: "trash"),
+                attributes: state.selectedConversations.isEmpty ? [.destructive, .disabled] : [.destructive]) { _ in
+                state.requestDelete(Set(model.messages.filter { state.selectedConversations.contains($0.sender) }.map(\.id)))
+            })
+        }
+        management.append(UIAction(title: L10n.t("清空全部短信"), image: UIImage(systemName: "trash"),
+                                   attributes: model.messages.isEmpty ? [.destructive, .disabled] : [.destructive]) { _ in
+            state.pendingDeletion = Set(model.messages.map(\.id))
+            state.showingClearConfirmation = true
+        })
+        let menu = UIMenu(children: [UIMenu(options: .displayInline, children: [toggle, refresh, markRead]),
+                                    UIMenu(options: .displayInline, children: management)])
+        menu.preferredElementSize = .small
+        return menu
+    }
+
+}
+
+/// Native compact menu metrics, with the same glass toolbar shell as compose.
+private struct SMSCompactActionsMenu: UIViewRepresentable {
+    let menu: UIMenu
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold), forImageIn: .normal)
+        button.showsMenuAsPrimaryAction = true
+        button.accessibilityLabel = L10n.t("短信操作")
+        button.accessibilityIdentifier = "sms-list-actions"
+        return button
+    }
+    func updateUIView(_ button: UIButton, context: Context) { button.menu = menu }
+}
+
+private extension View {
+    @ViewBuilder
+    func smsInboxScrollEdge() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+    }
+}
+
+private struct SMSInboxHeader: View {
+    @Binding var searchText: String
+    @ScaledMetric(relativeTo: .body) private var searchHeight = 44.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("短信"))
+                .font(.largeTitle.bold())
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 8)
+            SMSInboxSearchField(text: $searchText)
+                .frame(height: searchHeight)
+        }
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+    }
+}
+
+private struct SMSInboxSearchField: UIViewRepresentable {
+    @Binding var text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeUIView(context: Context) -> UISearchBar {
+        let searchBar = UISearchBar()
+        searchBar.searchBarStyle = .minimal
+        searchBar.delegate = context.coordinator
+        searchBar.searchTextField.adjustsFontForContentSizeCategory = true
+        return searchBar
+    }
+
+    func updateUIView(_ searchBar: UISearchBar, context: Context) {
+        context.coordinator.text = $text
+        let prompt = L10n.t("搜索姓名、号码或短信内容")
+        if searchBar.placeholder != prompt { searchBar.placeholder = prompt }
+        if searchBar.text != text { searchBar.text = text }
+    }
+
+    final class Coordinator: NSObject, UISearchBarDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) { self.text = text }
+
+        func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+            text.wrappedValue = searchText
+        }
+
+        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+            searchBar.resignFirstResponder()
+        }
+    }
+}
+
+struct MessagesView: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var contacts: ContactStore
+    @Binding var pendingRecipient: String?
+    @Binding var state: SMSConversationListState
+    let openConversation: (String) -> Void
+
+    private var conversations: [(sender: String, messages: [SMSMessage])] {
+        Dictionary(grouping: model.messages, by: \.sender)
+            .map { ($0.key, $0.value.sorted { $0.timestamp < $1.timestamp }) }
+            .filter { sender, messages in
+                PhoneContentSearch.smsMatches(sender: sender, contactName: contacts.contact(for: sender)?.name,
+                    messages: messages, query: state.searchText)
+            }
+            .sorted { lhs, rhs in
+                let lhsDate = lhs.messages.last?.timestamp ?? .distantPast
+                let rhsDate = rhs.messages.last?.timestamp ?? .distantPast
+                return lhsDate == rhsDate ? lhs.sender < rhs.sender : lhsDate > rhsDate
+            }
+    }
+
+    var body: some View {
+        let conversations = conversations
+        Group {
+            // Outside explicit deletion mode, row taps belong to navigation, not selection.
+            List(selection: state.editMode.isEditing ? $state.selectedConversations : nil) {
+                SMSInboxHeader(searchText: $state.searchText)
+                    .listRowInsets(.init(top: 0, leading: 12, bottom: 0, trailing: 12))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                if conversations.isEmpty {
+                    EmptyStateView(title: state.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? L10n.t("暂无短信") : L10n.t("未找到匹配的短信"), systemImage: "message")
+                        .listRowBackground(Color.clear)
+                } else {
+                    ForEach(conversations, id: \.sender) { conversation in
+                        Group {
+                            if state.editMode.isEditing {
+                                MessageConversationRow(sender: conversation.sender, messages: conversation.messages, searchQuery: state.searchText)
+                            } else {
+                                Button {
+                                    openConversation(conversation.sender)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        MessageConversationRow(sender: conversation.sender, messages: conversation.messages, searchQuery: state.searchText)
+                                        Image(systemName: "chevron.right")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(.init(
+                            top: 0,
+                            leading: PhoneListMetrics.horizontalInset,
+                            bottom: 0,
+                            trailing: PhoneListMetrics.horizontalInset
+                        ))
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in
+                            PhoneListMetrics.separatorLeading
+                        }
+                        .tag(conversation.sender)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                state.requestDelete(Set(conversation.messages.map(\.id)))
+                            } label: { Label("删除会话", systemImage: "trash") }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .smsInboxScrollEdge()
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: state.searchText) { _ in state.selectedConversations = [] }
+            .environment(\.editMode, $state.editMode)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, PhoneListMetrics.rowHeight)
+
+            .background(PhoneBackdrop())
+            .task { await contacts.loadIfAuthorized() }
+            .task {
+                await model.loadMessagesFromAgent(silently: true)
+            }
+            .onChange(of: pendingRecipient) { recipient in
+                if recipient != nil { state.showingComposer = true }
+            }
+            .sheet(isPresented: $state.showingComposer, onDismiss: { pendingRecipient = nil }) {
+                MessageComposer(initialRecipient: pendingRecipient ?? "")
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .confirmationDialog(L10n.t("清空全部短信"), isPresented: $state.showingClearConfirmation, titleVisibility: .visible) {
+                Button(L10n.t("删除"), role: .destructive) {
+                    model.deleteMessages(ids: state.pendingDeletion)
+                    state.pendingDeletion = []
+                }
+                Button(L10n.t("取消"), role: .cancel) {}
+            } message: {
+                Text("仅删除此 iPhone 上 AirSIM 内的短信记录，不删除安卓系统短信，无法恢复。")
+            }
+            .confirmationDialog("删除短信记录？", isPresented: $state.showingDeleteConfirmation, titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    model.deleteMessages(ids: state.pendingDeletion)
+                    state.selectedConversations = []
+                    state.pendingDeletion = []
+                }
+                Button("取消", role: .cancel) { state.pendingDeletion = [] }
+            } message: {
+                Text("仅删除此 iPhone 上的所选记录，不删除安卓系统短信。新收到的短信不受影响。")
+            }
+        }
+    }
+
+    private struct MessageConversationRow: View {
+        @EnvironmentObject private var model: AppModel
+        @EnvironmentObject private var contacts: ContactStore
+        let sender: String
+        let messages: [SMSMessage]
+        let searchQuery: String
+
+        private var previewMessage: SMSMessage? {
+            messages.last(where: { SMSConversationSearch.contains($0.content, query: searchQuery) }) ?? messages.last
+        }
+
+        private var contact: ContactStore.Contact? {
+            contacts.contact(for: sender)
+        }
+
+        private var displayName: String {
+            contact?.name ?? contacts.displayName(for: sender)
+        }
+
+        private var unreadCount: Int {
+            messages.filter { model.unreadMessageIDs.contains($0.id) }.count
+        }
+
+        var body: some View {
+            HStack(spacing: PhoneListMetrics.avatarSpacing) {
+                InitialAvatar(
+                    name: displayName,
+                    photoData: contact?.photoData,
+                    fallbackContent: contact == nil
+                        ? .person
+                        : RecentAvatarPolicy.content(contactName: contact?.name),
+                    size: PhoneListMetrics.avatarSize
+                )
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(displayName)
+                            .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                        if unreadCount > 0 {
+                            Text(unreadCount > 99 ? "99+" : String(unreadCount))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .frame(minWidth: 20, minHeight: 20)
+                                .background(Color(uiColor: .systemBlue), in: Capsule())
+                                .fixedSize()
+                                .accessibilityLabel(String(format: L10n.t("%d 条未读短信"), unreadCount))
+                                .accessibilityIdentifier("smsConversation.unread.\(sender)")
+                        }
+                    }
+                    Text(previewMessage?.content ?? "")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let latest = previewMessage {
+                        Text(SMSConversationPresentation.deliveryLabel(latest, english: L10n.effectiveLanguage == .en)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let message = previewMessage {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(message.timestamp, format: .dateTime.month(.abbreviated).day())
+                            .font(.subheadline)
+                        Text(message.timestamp, style: .time)
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(width: PhoneListMetrics.timeColumnWidth, alignment: .trailing)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(message.timestamp, format: .dateTime.year().month().day().hour().minute()))
+                }
+            }
+            .frame(minHeight: PhoneListMetrics.rowHeight)
+        }
+    }
+}
 
 private struct SMSAccountPicker: View {
     @EnvironmentObject private var model: AppModel
     let recipient: String
-    /// The conversation's own line (what `sendReply` really uses); falls back to the bound device.
+    /// Fork: the conversation's own line (what `sendReply` really uses); falls back to the bound device.
     var agentID: String? = nil
     var body: some View {
         if let agentID = agentID ?? model.currentAndroidAgent?.id ?? AndroidAgentBindingPreference.selected() {
@@ -257,13 +1389,26 @@ struct MessageThreadView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.inAppCallOverlayVisible) private var callOverlayVisible
+    @State private var showingConversationInfo = false
     @State private var isVisible = false
     let sender: String
+    var usesSystemBack = true
+    var returnMotion: SMSReturnMotion? = nil
+    let onBack: () -> Void
+    @ScaledMetric(relativeTo: .headline) private var headerClearance: CGFloat = 58
+    private static let avatarSize: CGFloat = 60
+    @State private var bottomOverlayHeight: CGFloat = 64
+    @StateObject private var scrollEdges = SMSScrollEdgeSource()
     @State private var reply = ""
+    @State private var sendingReply = false
+    @State private var feedbackClock = Date()
     @State private var pendingDeletion: Set<String> = []
     @State private var showingDeleteConfirmation = false
     @State private var selection = SMSMessageSelection()
     @FocusState private var composerFocused: Bool
+    // Fork: MMS image picked for a voip.ms line.
     @State private var photoItem: PhotosPickerItem?
     @State private var pickedImage: Data?
 
@@ -286,94 +1431,215 @@ struct MessageThreadView: View {
         reply.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// The line this conversation last used (e.g. a voip.ms number); replies go out on it.
+    private var replyFeedback: SMSSubmissionFeedback? {
+        model.smsSubmissionFeedback(for: sender, at: feedbackClock)
+    }
+
+    /// Fork: the line this conversation last used (e.g. a voip.ms number); replies go out on it.
     private var conversationLine: String? {
         messages.max { $0.timestamp < $1.timestamp }?.sourceAgentID
     }
 
     private var canSend: Bool { !trimmedReply.isEmpty || pickedImage != nil }
 
-    private var replyBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let pickedImage, let image = UIImage(data: pickedImage) {
-                ZStack(alignment: .topTrailing) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 72, height: 72)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    Button {
-                        self.pickedImage = nil
-                        photoItem = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 20))
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.white, .black.opacity(0.6))
-                    }
-                    .buttonStyle(.plain)
-                    .offset(x: 6, y: -6)
-                    .accessibilityLabel(L10n.t("移除图片"))
+    @ViewBuilder
+    private var pickedImagePreview: some View {
+        if let pickedImage, let image = UIImage(data: pickedImage) {
+            ZStack(alignment: .topTrailing) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 72, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Button {
+                    self.pickedImage = nil
+                    photoItem = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 20))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.6))
                 }
-                .padding(.leading, 56)
+                .buttonStyle(.plain)
+                .offset(x: 6, y: -6)
+                .accessibilityLabel(L10n.t("移除图片"))
             }
-            HStack(alignment: .bottom, spacing: 6) {
-                if model.agentSupportsMMS(conversationLine) {
-                    PhotosPicker(selection: $photoItem, matching: .images) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 20))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(L10n.t("添加图片"))
-                    .accessibilityIdentifier("sms.photo")
-                }
-                messageField
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 76)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(uiColor: SMSThemeColors.background))
+    }
+
+    private var replyBar: some View {
+        VStack(spacing: 6) {
+            if let feedback = replyFeedback {
+                SMSSubmissionFeedbackLabel(feedback: feedback, date: feedbackClock)
+            }
+            pickedImagePreview
+            replyInputBar
+        }
+        .modifier(SMSProtectionClock(deadline: replyFeedback?.retryAfter, date: $feedbackClock))
         .onChange(of: photoItem) { item in
             guard let item else { return }
             Task { pickedImage = try? await item.loadTransferable(type: Data.self) }
         }
     }
 
-    private var messageField: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            TextField(L10n.t("短信"), text: $reply, axis: .vertical)
-                .accessibilityIdentifier("sms.reply")
-                .focused($composerFocused)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .padding(.leading, 14)
-                .padding(.trailing, canSend ? 2 : 14)
-                .padding(.vertical, 8)
-            if canSend {
-                Button(action: sendReply) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(.tint))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+    private var replyInputBar: some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            Menu {
+                Button { showingConversationInfo = true } label: {
+                    Label("发送线路与联系人", systemImage: "simcard")
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 5)
-                .padding(.bottom, 3)
-                .accessibilityLabel(L10n.t("发送"))
+                Button {
+                    if let text = UIPasteboard.general.string { reply += text }
+                    composerFocused = true
+                } label: {
+                    Label("粘贴", systemImage: "doc.on.clipboard")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 25, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+                    .smsComposerGlass()
+            }
+            .tint(.primary)
+            .accessibilityLabel("短信操作")
+            .accessibilityIdentifier("sms.actions")
+
+            if model.agentSupportsMMS(conversationLine) {
+                // Fork: voip.ms lines send MMS through the relay.
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 21, weight: .regular))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .smsComposerGlass()
+                }
+                .accessibilityLabel(L10n.t("添加图片"))
+                .accessibilityIdentifier("sms.photo")
+            }
+
+            HStack(alignment: .bottom, spacing: 0) {
+                TextField(L10n.t("信息 · 短信"), text: $reply, axis: .vertical)
+                    .accessibilityIdentifier("sms.reply")
+                    .focused($composerFocused)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .lineLimit(1...5)
+                    .padding(.leading, 16)
+                    .padding(.vertical, 11)
+                if canSend {
+                    Button(action: sendReply) {
+                        Group {
+                            if sendingReply { ProgressView().tint(.white) }
+                            else { Image(systemName: "arrow.up") }
+                        }
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(.green, in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t(sendingReply ? "正在发送" : "发送"))
+                    .disabled(sendingReply || (replyFeedback?.remainingSeconds(at: feedbackClock) ?? 0) > 0)
+                    .opacity((replyFeedback?.remainingSeconds(at: feedbackClock) ?? 0) > 0 ? 0.4 : 1)
+                } else {
+                    // SMS has no audio-message transport. This opens the system
+                    // keyboard, where the user can also use system dictation.
+                    Button { composerFocused = true } label: {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开短信输入键盘")
+                }
+            }
+            .padding(.trailing, 4)
+            .smsComposerGlass()
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    private var conversationHeader: some View {
+        VStack(spacing: 1) {
+            conversationAvatar.accessibilityHidden(true)
+            Button { showingConversationInfo = true } label: {
+                HStack(spacing: 5) {
+                    Text(model.contacts.displayName(for: sender))
+                        .font(.headline)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .smsComposerGlass()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("联系人与发送线路，\(model.contacts.displayName(for: sender))")
+            .accessibilityIdentifier("sms.conversationInfo")
+        }
+        .frame(maxWidth: 280)
+    }
+
+    @ViewBuilder
+    private var conversationAvatar: some View {
+        if let contact = model.contacts.contact(for: sender) {
+            InitialAvatar(name: contact.name, photoData: contact.photoData, size: Self.avatarSize)
+        } else if let brand = SMSCarrierBrand.match(sender) {
+            // Fork: service numbers (10086, banks, couriers) show their logo.
+            SMSServiceArtwork(brand: brand, size: Self.avatarSize)
+        } else {
+            Circle()
+                .fill(LinearGradient(colors: [Color(red: 0.36, green: 0.34, blue: 0.45),
+                                               Color(red: 0.28, green: 0.25, blue: 0.38)],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 50))
+                        .foregroundStyle(.white)
+                        .offset(y: 7)
+                }
+                .frame(width: Self.avatarSize, height: Self.avatarSize)
+                .clipShape(Circle())
+        }
+    }
+
+    private var conversationInfo: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("联系人", value: model.contacts.displayName(for: sender))
+                    LabeledContent("号码", value: sender)
+                        .textSelection(.enabled)
+                }
+                Section("发送线路") { SMSAccountPicker(recipient: sender, agentID: conversationLine) }
+            }
+            .navigationTitle("联系人与发送线路")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingConversationInfo = false }
+                }
             }
         }
-        .smsComposerGlass()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func sendReply() {
         let body = trimmedReply
-        // The bubble appears at once as "发送中…" and settles in the background.
-        // Reply from the line this conversation last used (e.g. a voip.ms number), not
-        // whichever device happens to be bound.
+        guard (replyFeedback?.remainingSeconds(at: Date()) ?? 0) == 0 else { return }
+        // Fork: the bubble appears at once as "发送中…" and settles in the background, on the
+        // line this conversation last used (e.g. a voip.ms number), not whichever device is bound.
         let line = conversationLine
         if let image = pickedImage {
             if model.enqueueMMS(to: sender, content: body, imageData: image, agentID: line) {
@@ -388,54 +1654,30 @@ struct MessageThreadView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            SMSConversationTimelineView(
-                messages: messages,
-                selection: selection,
-                locale: dateLocale,
-                onBeginSelection: { id in
-                    composerFocused = false
-                    selection.begin(with: id)
-                },
-                onToggleSelection: { selection.toggle($0) },
-                onBeginTextSelection: { composerFocused = false },
-                onResend: { model.resendSMS($0) }
-            )
+        conversationChrome(timeline)
+        .overlay(alignment: .top) {
+            // Align the avatar with the native back control without fitting it into the toolbar.
+            conversationHeader.padding(.top, -40)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // One plain page under the navigation bar, timeline and reply bar (no gray band at the top).
-        .background(Color(uiColor: SMSThemeColors.background).ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if selection.isSelecting { selectionBar } else { replyBar }
-        }
+        .sheet(isPresented: $showingConversationInfo) { conversationInfo }
+
         .onChange(of: messages) { selection.reconcile(with: $0); acknowledgeVisibleMessages() }
-        .onAppear { isVisible = true; acknowledgeVisibleMessages() }
         .onDisappear { isVisible = false }
         .onChange(of: scenePhase) { _ in acknowledgeVisibleMessages() }
-        .onChange(of: model.inAppPresentedCall?.id) { _ in acknowledgeVisibleMessages() }
-        .navigationTitle(model.contacts.displayName(for: sender))
+        .onChange(of: callOverlayVisible) { visible in
+            if visible { composerFocused = false }
+            acknowledgeVisibleMessages()
+        }
+        .navigationBarBackButtonHidden(!usesSystemBack)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 2) {
-                    HStack(spacing: 6) {
-                        if model.contacts.contact(for: sender) == nil, let brand = SMSCarrierBrand.match(sender) {
-                            SMSServiceArtwork(brand: brand, size: 22)
-                        }
-                        Text(model.contacts.displayName(for: sender)).font(.headline).lineLimit(1)
-                    }
-                    SMSAccountPicker(recipient: sender, agentID: conversationLine)
-                }
+            if !usesSystemBack {
+                ToolbarItem(placement: .topBarLeading) { backButton }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                if selection.isSelecting {
-                    Button {
-                        selection.cancel()
-                        composerFocused = false
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .accessibilityLabel(L10n.t("取消选择"))
+            if selection.isSelecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("取消选择")) { selection.cancel(); composerFocused = false }
                 }
             }
         }
@@ -457,8 +1699,116 @@ struct MessageThreadView: View {
         } message: { Text(L10n.t("仅删除此 iPhone 上 AirSIM 内的记录，不删除安卓系统短信。")) }
     }
 
+    private func closeConversation() {
+        composerFocused = false
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) { onBack() }
+    }
+
+    private var backButton: some View {
+        Button(action: closeConversation) {
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 22, weight: .medium))
+                if !model.unreadMessageIDs.isEmpty {
+                    Text(model.unreadMessageIDs.count.formatted())
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .foregroundStyle(Color.black.opacity(0.65))
+                        .background(.white, in: Capsule())
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.automatic)
+        .accessibilityLabel("返回短信")
+        .accessibilityIdentifier("sms.back")
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+
+    private var timeline: some View {
+            SMSConversationTimelineView(
+                messages: messages,
+                selection: selection,
+                locale: dateLocale,
+                topOverlayHeight: headerClearance,
+                bottomOverlayHeight: bottomOverlayHeight + 8,
+                scrollEdges: scrollEdges,
+                onBeginSelection: { id in
+                    composerFocused = false
+                    selection.begin(with: id)
+                },
+                onToggleSelection: { selection.toggle($0) },
+                onBeginTextSelection: { composerFocused = false },
+                onResend: { model.resendSMS($0) },
+                onDidAppear: {
+                    isVisible = true
+                    acknowledgeVisibleMessages()
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(uiColor: SMSThemeColors.background))
+    }
+
+    private var composer: some View {
+        VStack(spacing: 0) {
+            if selection.isSelecting { selectionBar } else { replyBar }
+        }
+    }
+
+    @ViewBuilder
+    private func conversationChrome<Content: View>(_ content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            // Extend only the scrolling surface beneath system bars. Keep the
+            // overlay controls in the safe area and continue avoiding keyboards.
+            // Otherwise UIKit clips its edge effect at the navigation bar seam.
+            GeometryReader { _ in
+                content.ignoresSafeArea(.container, edges: .vertical)
+            }
+                .overlay(alignment: .bottom) {
+                    SMSNativeEdgeContainer(source: scrollEdges, edge: .bottom,
+                        returnMotion: returnMotion,
+                        content: composer.environmentObject(model).environmentObject(settings))
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: SMSComposerHeightKey.self, value: geometry.size.height)
+                        })
+                }
+                .onPreferenceChange(SMSComposerHeightKey.self) { height in
+                    if height > 0, abs(bottomOverlayHeight - height) > 0.5 {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { bottomOverlayHeight = height }
+                    }
+                }
+                .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        } else {
+            content
+                .overlay(alignment: .bottom) {
+                    composer
+                        .background {
+                            SMSScrollEdgeBlur(edge: .bottom)
+                                .padding(.top, -32)
+                                .ignoresSafeArea(edges: .bottom)
+                                .allowsHitTesting(false)
+                        }
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: SMSComposerHeightKey.self, value: geometry.size.height)
+                        })
+                }
+                .onPreferenceChange(SMSComposerHeightKey.self) { height in
+                    if height > 0, abs(bottomOverlayHeight - height) > 0.5 {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { bottomOverlayHeight = height }
+                    }
+                }
+        }
+    }
+
     private func acknowledgeVisibleMessages() {
-        guard isVisible, scenePhase == .active, model.inAppPresentedCall == nil else { return }
+        guard isVisible, scenePhase == .active, !callOverlayVisible else { return }
         model.markMessagesRead(messages)
     }
 
@@ -489,7 +1839,6 @@ struct MessageThreadView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(.bar)
     }
 }
 
@@ -579,6 +1928,7 @@ struct MessageComposer: View {
     @State private var recipient: String
     @State private var content = ""
     @State private var sending = false
+    @State private var feedbackClock = Date()
     @State private var showingContacts = false
 
     init(initialRecipient: String) { _recipient = State(initialValue: initialRecipient) }
@@ -598,10 +1948,15 @@ struct MessageComposer: View {
         }.prefix(5))
     }
 
+    private var feedback: SMSSubmissionFeedback? {
+        model.smsSubmissionFeedback(for: recipient, at: feedbackClock)
+    }
+
     private var canSend: Bool {
         !recipient.trimmingCharacters(in: .whitespaces).isEmpty
             && !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !sending
+            && (feedback?.remainingSeconds(at: feedbackClock) ?? 0) == 0
     }
 
     var body: some View {
@@ -623,9 +1978,12 @@ struct MessageComposer: View {
                 Divider()
                 Spacer(minLength: 0)
                 Divider()
+                if let feedback {
+                    SMSSubmissionFeedbackLabel(feedback: feedback, date: feedbackClock)
+                }
                 messageInputBar
             }
-            .background(Color(uiColor: SMSThemeColors.background).ignoresSafeArea())
+            .background(PhoneBackdrop())
             .navigationTitle(L10n.t("新信息"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -637,6 +1995,7 @@ struct MessageComposer: View {
                         .disabled(!canSend)
                 }
             }
+            .modifier(SMSProtectionClock(deadline: feedback?.retryAfter, date: $feedbackClock))
             .task { await model.contacts.loadIfAuthorized(force: true) }
             .sheet(isPresented: $showingContacts) {
                 MessageContactPicker { phone in
@@ -752,13 +2111,15 @@ struct MessageComposer: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color(uiColor: SMSThemeColors.background))
+        .background(Color(uiColor: .systemBackground))
     }
 
     private func sendNow() {
         guard canSend else { return }
-        // Recorded immediately as "发送中…"; delivery continues after the sheet closes.
-        if model.enqueueSMS(to: recipient, content: content) { dismiss() }
+        let submittedRecipient = recipient
+        let submittedContent = content
+        // Fork: recorded at once as "发送中…"; delivery continues after the sheet closes.
+        if model.enqueueSMS(to: submittedRecipient, content: submittedContent) { dismiss() }
     }
 }
 
@@ -853,12 +2214,189 @@ private struct MessageContactPicker: View {
 
 // MARK: - 通讯录
 
+struct ContactsView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.openURL) private var openURL
+    let onCall: (String) -> Void
+    let onMessage: (String) -> Void
+    @State private var search = ""
+
+    private var filtered: [ContactStore.Contact] {
+        guard !search.isEmpty else { return model.contacts.contacts }
+        return model.contacts.contacts.filter {
+            $0.name.localizedCaseInsensitiveContains(search) || $0.phones.contains { $0.contains(search) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !model.contacts.isAuthorized {
+                    EmptyStateView(
+                        title: model.contacts.authorizationState == .denied
+                            ? "通讯录权限已关闭"
+                            : L10n.t("授权访问通讯录"),
+                        systemImage: "person.crop.circle.badge.questionmark",
+                        actionTitle: model.contacts.authorizationState == .denied
+                            ? "前往系统设置"
+                            : L10n.t("授权访问通讯录")
+                    ) {
+                        if model.contacts.authorizationState == .denied {
+                            openURL(URL(string: UIApplication.openSettingsURLString)!)
+                        } else {
+                            Task { await model.contacts.requestAccessAndLoad() }
+                        }
+                    }
+                } else if filtered.isEmpty {
+                    EmptyStateView(title: L10n.t("通讯录为空"), systemImage: "person.2")
+                } else {
+                    List(filtered) { contact in
+                        NavigationLink {
+                            ContactDetailView(contact: contact, onCall: onCall, onMessage: onMessage)
+                        } label: {
+                            HStack(spacing: PhoneListMetrics.avatarSpacing) {
+                                InitialAvatar(
+                                    name: contact.name,
+                                    photoData: contact.photoData,
+                                    fallbackContent: RecentAvatarPolicy.content(contactName: contact.name),
+                                    size: PhoneListMetrics.avatarSize
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(contact.name)
+                                        .font(.body.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(contact.phones.first ?? "")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(minHeight: PhoneListMetrics.rowHeight)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(.init(
+                            top: 0,
+                            leading: PhoneListMetrics.horizontalInset,
+                            bottom: 0,
+                            trailing: PhoneListMetrics.horizontalInset
+                        ))
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in
+                            PhoneListMetrics.separatorLeading
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .environment(\.defaultMinListRowHeight, PhoneListMetrics.rowHeight)
+
+                }
+            }
+            .background(PhoneBackdrop())
+            .navigationTitle("\(L10n.t("通讯录")) · \(model.contacts.contacts.count)")
+            .searchable(
+                text: $search,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: L10n.t("搜索姓名或号码")
+            )
+            .refreshable { await model.contacts.requestAccessAndLoad() }
+            .task { await model.contacts.loadIfAuthorized(force: true) }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if model.contacts.isLimitedAccess {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("通讯录为受限访问，只显示已授权联系人；点此选择更多联系人", systemImage: "person.crop.circle.badge.exclamationmark")
+                            .font(.footnote)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(.thinMaterial)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
 private extension View {
-    /// Message input field: surface fill, 1pt control border, radius 10 (no glass, no capsule).
+    /// iOS 26 起短信输入框使用原生 Liquid Glass；旧系统回退为系统填充色。
+    @ViewBuilder
     func smsComposerGlass() -> some View {
-        background(Color(uiColor: WarmPalette.card), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(uiColor: WarmPalette.controlBorder), lineWidth: 1))
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular, in: Capsule(style: .continuous))
+        } else {
+            background(
+                Capsule(style: .continuous).fill(Color(uiColor: .secondarySystemBackground))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
+            )
+        }
+    }
+
+    @ViewBuilder
+    func dialKeySurface() -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            background(Color(uiColor: .tertiarySystemFill), in: Circle())
+        }
+    }
+}
+
+private struct ContactDetailView: View {
+    let contact: ContactStore.Contact
+    let onCall: (String) -> Void
+    let onMessage: (String) -> Void
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        InitialAvatar(name: contact.name, photoData: contact.photoData, size: 82)
+                        Text(contact.name).font(.title2.weight(.semibold))
+                    }
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+            }
+            Section {
+                ForEach(contact.phones, id: \.self) { phone in
+                    HStack {
+                        Text(phone)
+                            .font(.body.monospacedDigit())
+                        Spacer()
+                        HStack(spacing: 12) {
+                            Button { onMessage(phone) } label: {
+                                Image(systemName: "message.fill")
+                                    .foregroundStyle(.blue)
+                                    .frame(width: 42, height: 42)
+                                    .background(Color.blue.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.t("发短信"))
+
+                            Button { onCall(phone) } label: {
+                                Image(systemName: "phone.fill")
+                                    .foregroundStyle(.green)
+                                    .frame(width: 42, height: 42)
+                                    .background(Color.green.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(L10n.t("拨号"))
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(contact.name)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1019,18 +2557,61 @@ enum CallProximityPolicy {
     }
 }
 
+/// Remains reachable above every tab, including the SMS thread and its keyboard.
+/// Restoring this surface does not answer, redial or change the audio route.
+struct MinimizedCallBar: View {
+    @EnvironmentObject private var model: AppModel
+    let call: CallRecord
+    let onRestore: () -> Void
+
+    private var status: String {
+        switch CallSurfaceContent(state: call.state).phase {
+        case .incoming: return "来电待接听"
+        case .outgoing: return "正在连接"
+        case .connected: return "通话中"
+        }
+    }
+
+    var body: some View {
+        Button(action: onRestore) {
+            HStack(spacing: 10) {
+                Image(systemName: "phone.fill").foregroundStyle(.green)
+                Text(status).fontWeight(.semibold)
+                Text(model.contacts.displayName(for: call.number))
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                Text("返回通话").fontWeight(.semibold).fixedSize()
+                Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+            }
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(.regularMaterial)
+        .accessibilityLabel("\(status)，\(model.contacts.displayName(for: call.number))，返回通话")
+        .accessibilityIdentifier("call.return")
+    }
+}
+
 struct ActiveCallView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let call: CallRecord
-    var isPresented = true
-    var onMinimize: (() -> Void)? = nil
+    let onMinimize: () -> Void
+    let onOpenMessages: () -> Void
     @State private var showingKeypad = false
 
     private var isCompact: Bool { horizontalSizeClass == .compact }
     private var content: CallSurfaceContent { CallSurfaceContent(state: call.state) }
-    private var controlSize: CGFloat { isCompact ? 80 : 84 }
+    private var avatarSize: CGFloat {
+        content.phase == .incoming ? (isCompact ? 116 : 132) : (isCompact ? 92 : 112)
+    }
+    private var controlSize: CGFloat { isCompact ? 62 : 68 }
     private var displayName: String { model.contacts.displayName(for: call.number) }
     private var callSIMLabel: String? {
         guard let slot = call.slotIndex, slot >= 0 else { return nil }
@@ -1053,95 +2634,88 @@ struct ActiveCallView: View {
             GeometryReader { proxy in
                 let twoColumns = PhoneWindowLayout.usesTwoColumns(proxy.size,
                     accessibilitySize: dynamicTypeSize.isAccessibilitySize)
+                let layout = twoColumns
+                    ? AnyLayout(HStackLayout(alignment: .center, spacing: 32))
+                    : AnyLayout(VStackLayout(spacing: 32))
                 ScrollView {
-                    if twoColumns {
-                        HStack(spacing: 32) {
-                            callIdentity.frame(maxWidth: .infinity)
-                            callActions.frame(maxWidth: .infinity)
+                    VStack(spacing: 24) {
+                        callHeader(title: content.phase == .incoming ? "AirSIM 来电" : "AirSIM 通话",
+                                   showsRecording: content.phase == .connected)
+                        layout {
+                            callIdentity(avatarDiameter: twoColumns ? 64 : avatarSize)
+                                .frame(maxWidth: .infinity)
+                            callActions
+                                .frame(maxWidth: .infinity)
                         }
-                        .padding(24)
-                        .frame(maxWidth: 1000, minHeight: proxy.size.height)
-                        .frame(maxWidth: .infinity)
-                    } else {
-                        VStack(spacing: 0) {
-                            callIdentity.padding(.top, proxy.size.height < 600 ? 20 : 56)
-                            Spacer(minLength: 32)
-                            callActions.padding(.bottom, 32)
-                        }
-                        .padding(.horizontal, 22)
-                        .frame(maxWidth: 520, minHeight: proxy.size.height)
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: 1000, maxHeight: .infinity)
                     }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
                 .scrollIndicators(.hidden)
             }
         }
+        // The view identity and audio lifecycle survive window resizing. Overflow
+        // remains reachable in short windows and at accessibility text sizes.
         .contentShape(Rectangle())
         .sheet(isPresented: $showingKeypad) { DTMFKeypadView() }
         .environment(\.colorScheme, .dark)
-        .preferredColorScheme(isPresented ? .dark : nil)
+        .preferredColorScheme(.dark)
         .onAppear { updateProximityMonitoring() }
         .onChange(of: call.state) { _ in updateProximityMonitoring() }
-        .onChange(of: isPresented) { _ in updateProximityMonitoring() }
-        .onChange(of: call.id) { _ in showingKeypad = false }
         .onChange(of: model.audio.speakerEnabled) { _ in updateProximityMonitoring() }
         .onDisappear { UIDevice.current.isProximityMonitoringEnabled = false }
     }
 
-    private var callIdentity: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "phone.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.blue)
-                    .frame(width: 16, height: 16)
-                    .background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 4))
-                    .accessibilityHidden(true)
-                Text("AirSIM 音频 –")
-                if content.showsDuration {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(durationText(at: context.date)).monospacedDigit()
-                    }
-                } else {
-                    Text(content.phase == .incoming ? "等待接听" : "正在呼叫")
-                }
-            }
-            .font(.title3.weight(.medium))
-            .foregroundStyle(.white.opacity(0.65))
-            HStack(spacing: 12) {
-                if contactPhotoData != nil {
-                    InitialAvatar(name: displayName, photoData: contactPhotoData, size: 32)
-                        .accessibilityHidden(true)
-                }
-                Text(displayName)
-                    .font(.largeTitle.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
+    private func callIdentity(avatarDiameter: CGFloat) -> some View {
+        VStack(spacing: 16) {
+            InitialAvatar(name: displayName, photoData: contactPhotoData, size: avatarDiameter)
+                .overlay { Circle().strokeBorder(.white.opacity(0.20), lineWidth: 1) }
+                .accessibilityHidden(true)
+            Text(displayName)
+                .font(.largeTitle.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
             if let number = call.number, number != displayName {
-                Text(number).font(.title3.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
+                Text(number)
+                    .font(.title3.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.68))
                     .textSelection(.enabled)
             }
             let simLabel = [callSIMLabel, PhoneRegionLookup.serviceDescription(for: call.number) ?? PhoneRegionLookup.region(for: call.number)].compactMap { $0 }.joined(separator: " · ")
             if !simLabel.isEmpty {
-                Text(simLabel).font(.subheadline).foregroundStyle(.white.opacity(0.78))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                Label(simLabel, systemImage: call.slotIndex == nil ? "mappin.and.ellipse" : "simcard")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.68))
             }
             if content.phase == .incoming {
+                Text(L10n.t("等待接听"))
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.68))
                 connectivityBadge
-            } else if model.audio.receiveOnly || !model.callAudioIsActive {
-                // Keep early-media/recovery evidence visible; never imply a connected call.
-                audioStatusBadge
-            }
-            if let error = model.audio.errorMessage, !error.isEmpty {
-                Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center)
+            } else {
+                if content.phase == .outgoing {
+                    Text("正在呼叫 · 尚未接通")
+                        .font(.subheadline).foregroundStyle(.white.opacity(0.68))
+                }
+                if let progress = model.cloudAnswerProgress {
+                    CloudAnswerProgressPanel(progress: progress)
+                } else {
+                    if content.showsDuration {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(durationText(at: context.date))
+                                .font(.title2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.82))
+                                .contentTransition(.numericText())
+                        }
+                    }
+                    audioStatusBadge
+                }
+                if let error = model.audio.errorMessage, !error.isEmpty {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                }
             }
         }
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
@@ -1151,65 +2725,79 @@ struct ActiveCallView: View {
                 CallDecisionButton(title: L10n.t("拒接"), icon: "phone.down.fill", color: .red) {
                     Task { await model.reject() }
                 }
-                CallDecisionButton(title: L10n.t(model.answeringCall ? "接听中…" : "接听"),
-                                   icon: "phone.fill", color: .green) {
+                CallDecisionButton(title: L10n.t("接听"), icon: "phone.fill", color: .green) {
                     Task { await model.answer() }
                 }
-                .disabled(model.answeringCall)
-                .opacity(model.answeringCall ? 0.6 : 1)
             }
         } else {
-            VStack(spacing: 24) {
-                HStack(alignment: .top, spacing: 0) {
+            VStack(spacing: 28) {
+                HStack(spacing: 20) {
+                    if content.phase == .connected {
+                    CallCircleButton(
+                        title: model.isMuted ? L10n.t("取消静音") : L10n.t("静音"),
+                        icon: model.isMuted ? "mic.slash.fill" : "mic.fill",
+                        color: model.isMuted ? .orange : nil,
+                        foregroundColor: .white, size: controlSize
+                    ) { Task { await model.toggleMute() } }
+                    CallCircleButton(title: "键盘", icon: "circle.grid.3x3.fill", color: nil,
+                                     foregroundColor: .white, size: controlSize) {
+                        showingKeypad = true
+                    }
+                    }
                     SpeakerRouteButton(audio: model.audio, size: controlSize, action: model.toggleSpeaker)
-                        .frame(maxWidth: .infinity)
-                    if let onMinimize {
-                        CallCircleButton(title: "收起", icon: "arrow.down.right.and.arrow.up.left",
-                                         color: nil, size: controlSize, action: onMinimize)
-                            .accessibilityIdentifier("call.minimize")
-                            .frame(maxWidth: .infinity)
-                    }
-                    CallCircleButton(title: model.isMuted ? "取消静音" : "静音", icon: "mic.slash.fill",
-                        color: model.isMuted ? .white : nil,
-                        foregroundColor: model.isMuted ? .black : .white, size: controlSize) {
-                        Task { await model.toggleMute() }
-                    }
-                    .disabled(content.phase != .connected)
-                    .frame(maxWidth: .infinity)
                 }
-                HStack(alignment: .top, spacing: 0) {
-                    Menu {
-                        Button {
-                            Task { await model.toggleRecording() }
-                        } label: {
-                            Label(model.isRecording ? "停止录音" : "录音",
-                                  systemImage: model.isRecording ? "stop.circle" : "record.circle")
-                        }
-                        .disabled(content.phase != .connected)
-                    } label: {
-                        VStack(spacing: 7) {
-                            Image(systemName: model.isRecording ? "record.circle.fill" : "ellipsis").font(.title2.weight(.semibold))
-                                .foregroundStyle(model.isRecording ? Color.red : Color.white)
-                                .frame(width: controlSize, height: controlSize)
-                                .callControlGlass(tint: nil, shape: .circle)
-                            Text("更多").font(.subheadline)
-                        }
-                        .foregroundStyle(.white)
-                    }
-                    .frame(maxWidth: .infinity)
-                    CallDecisionButton(title: "结束", icon: "phone.down.fill",
-                                       color: Color(red: 0.78, green: 0.06, blue: 0.04), size: controlSize) {
-                        Task { await model.hangup() }
-                    }
-                    .accessibilityLabel("挂断")
-                    .frame(maxWidth: .infinity)
-                    CallCircleButton(title: "拨号键盘", icon: "circle.grid.3x3.fill", color: nil,
-                                     size: controlSize) { showingKeypad = true }
-                        .disabled(content.phase != .connected)
-                        .frame(maxWidth: .infinity)
+                CallDecisionButton(title: L10n.t("挂断"), icon: "phone.down.fill", color: .red) {
+                    Task { await model.hangup() }
                 }
             }
         }
+    }
+
+    private func callHeader(title: String, showsRecording: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onMinimize) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 44)
+            }
+            .callControlGlass(tint: nil)
+            .accessibilityLabel("收起通话")
+            .accessibilityHint("通话继续，可查看短信或其他页面")
+            .accessibilityIdentifier("call.minimize")
+            Text(title)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            Spacer()
+            Button(action: onOpenMessages) {
+                Image(systemName: "message.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if !model.unreadMessageIDs.isEmpty {
+                            Circle().fill(.red).frame(width: 9, height: 9)
+                                .padding(5)
+                        }
+                    }
+            }
+            .callControlGlass(tint: nil)
+            .accessibilityLabel("查看短信")
+            .accessibilityValue("\(model.unreadMessageIDs.count) 条未读短信")
+            .accessibilityIdentifier("call.messages")
+            if showsRecording {
+                Button {
+                    Task { await model.toggleRecording() }
+                } label: {
+                    Image(systemName: model.isRecording ? "record.circle.fill" : "record.circle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(model.isRecording ? .red : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .callControlGlass(tint: model.isRecording ? .red.opacity(0.16) : nil)
+                .accessibilityLabel(model.isRecording ? L10n.t("停止录音") : L10n.t("录音"))
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.white.opacity(0.72))
+        .frame(maxWidth: 520)
     }
 
     private var connectivityBadge: some View {
@@ -1223,7 +2811,7 @@ struct ActiveCallView: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 38)
-        .background(Color.white.opacity(0.08), in: Capsule())
+        .callControlGlass(tint: (moduleIsReachable ? Color.green : Color.orange).opacity(0.10))
         .accessibilityElement(children: .combine)
     }
 
@@ -1245,8 +2833,7 @@ struct ActiveCallView: View {
         }
         .padding(.horizontal, 13)
         .frame(minHeight: 38)
-        .background(Color.white.opacity(0.08), in: Capsule())
-        .accessibilityElement(children: .combine)
+        .callControlGlass(tint: statusColor.opacity(0.10))
     }
 
     private var moduleIsReachable: Bool {
@@ -1277,10 +2864,53 @@ struct ActiveCallView: View {
     }
 
     private func updateProximityMonitoring() {
-        UIDevice.current.isProximityMonitoringEnabled = isPresented && CallProximityPolicy.shouldMonitor(
+        UIDevice.current.isProximityMonitoringEnabled = CallProximityPolicy.shouldMonitor(
             state: call.state,
             speakerEnabled: model.audio.speakerEnabled
         )
+    }
+}
+
+/// Four cloud answer steps with the waited time, or the failure and what to do.
+private struct CloudAnswerProgressPanel: View {
+    let progress: CloudAnswerProgress
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let average = CloudAnswerDurationHistory.average()
+            VStack(alignment: .leading, spacing: 8) {
+                if let failure = progress.failure {
+                    Text(failure.title).font(.headline).foregroundStyle(.red)
+                    if let advice = failure.advice {
+                        Text(advice).font(.subheadline).foregroundStyle(.white.opacity(0.82))
+                    }
+                } else {
+                    ForEach(CloudAnswerStage.allCases, id: \.self) { stage in
+                        HStack(spacing: 8) {
+                            if stage < progress.stage {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            } else if stage == progress.stage {
+                                ProgressView().controlSize(.small).tint(.white)
+                            } else {
+                                Image(systemName: "circle").foregroundStyle(.white.opacity(0.35))
+                            }
+                            Text(stage.title)
+                                .font(.subheadline.weight(stage == progress.stage ? .semibold : .regular))
+                                .foregroundStyle(.white.opacity(stage > progress.stage ? 0.45 : 0.9))
+                        }
+                    }
+                    Text(progress.detail(at: context.date, average: average))
+                        .font(.footnote).foregroundStyle(.white.opacity(0.75))
+                    Text(progress.waitedText(at: context.date, average: average))
+                        .font(.footnote.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: 360, alignment: .leading)
+            .background((progress.failure == nil ? Color.white : Color.red).opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityElement(children: .combine)
+        }
     }
 }
 
@@ -1289,24 +2919,15 @@ private struct SpeakerRouteButton: View {
     let size: CGFloat
     let action: () -> Void
 
-    private var outputTitle: String {
-        if audio.speakerEnabled { return "扬声器" }
-        let output = AVAudioSession.sharedInstance().currentRoute.outputs.first
-        if output == nil || output?.portType == .builtInReceiver { return "听筒" }
-        return "音频"
-    }
-
     var body: some View {
         CallCircleButton(
-            title: outputTitle,
-            icon: "speaker.wave.2.fill",
-            color: audio.speakerEnabled ? .white : nil,
-            foregroundColor: audio.speakerEnabled ? .black : .white,
+            title: L10n.t("扬声器"),
+            icon: audio.speakerEnabled ? "speaker.wave.2.fill" : "speaker.fill",
+            color: audio.speakerEnabled ? .blue : nil,
+            foregroundColor: .white,
             size: size,
             action: action
         )
-        .accessibilityValue(audio.speakerEnabled ? "已开启" : "已关闭")
-        .accessibilityHint(audio.routeDescription)
     }
 }
 
@@ -1314,7 +2935,6 @@ private struct CallDecisionButton: View {
     let title: String
     let icon: String
     let color: Color
-    var size: CGFloat = 76
     let action: () -> Void
 
     var body: some View {
@@ -1322,18 +2942,18 @@ private struct CallDecisionButton: View {
             VStack(spacing: 10) {
                 Circle()
                     .fill(color.gradient)
-                    .frame(width: size, height: size)
+                    .frame(width: 76, height: 76)
                     .overlay {
                         Image(systemName: icon)
                             .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(.white)
                     }
-
+                    .shadow(color: color.opacity(0.28), radius: 16, y: 8)
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.92))
             }
-            .frame(width: size)
+            .frame(minWidth: 96, minHeight: 108)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1355,15 +2975,14 @@ private struct CallCircleButton: View {
                 Circle().fill(.clear).frame(width: size, height: size).overlay {
                     Image(systemName: icon).font(.title2.weight(.semibold)).foregroundStyle(foregroundColor)
                 }
-                .callControlGlass(tint: color, shape: .circle)
+                .callControlGlass(tint: color?.opacity(0.24), shape: .circle)
                 Text(title)
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.white.opacity(0.88))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            .frame(width: size, alignment: .top)
-            .contentShape(Rectangle())
+            .frame(minWidth: size)
         }
         .buttonStyle(.plain)
     }
@@ -1372,14 +2991,19 @@ private struct CallCircleButton: View {
 private struct CallBackdrop: View {
     var body: some View {
         ZStack {
-            LinearGradient(stops: [
-                .init(color: Color(red: 0.13, green: 0.25, blue: 0.40), location: 0),
-                .init(color: Color(red: 0.18, green: 0.31, blue: 0.48), location: 0.28),
-                .init(color: Color(red: 0.18, green: 0.24, blue: 0.34), location: 0.68),
-                .init(color: Color(red: 0.18, green: 0.19, blue: 0.19), location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-            RadialGradient(colors: [Color(red: 0.41, green: 0.28, blue: 0.35).opacity(0.38), .clear],
-                center: UnitPoint(x: 0.9, y: 0.48), startRadius: 0, endRadius: 440)
+            Color(red: 0.008, green: 0.012, blue: 0.025)
+            RadialGradient(
+                colors: [Color.blue.opacity(0.24), .clear],
+                center: .topTrailing,
+                startRadius: 10,
+                endRadius: 420
+            )
+            RadialGradient(
+                colors: [Color.cyan.opacity(0.12), .clear],
+                center: .bottomLeading,
+                startRadius: 20,
+                endRadius: 360
+            )
         }
         .ignoresSafeArea()
     }
@@ -1388,25 +3012,17 @@ private struct CallBackdrop: View {
 private enum CallControlShape { case capsule, circle }
 
 private struct CallControlGlass: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let tint: Color?
     let shape: CallControlShape
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if reduceTransparency {
-            switch shape {
-            case .capsule:
-                content.background(tint ?? Color(white: 0.20), in: Capsule())
-            case .circle:
-                content.background(tint ?? Color(white: 0.20), in: Circle())
-            }
-        } else if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *) {
             switch shape {
             case .capsule:
                 content.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
             case .circle:
-                content.glassEffect(.clear.tint(tint ?? .white.opacity(0.06)).interactive(), in: Circle())
+                content.glassEffect(.regular.tint(tint).interactive(), in: Circle())
             }
         } else {
             switch shape {
@@ -1414,7 +3030,6 @@ private struct CallControlGlass: ViewModifier {
                 content.background(.ultraThinMaterial, in: Capsule())
             case .circle:
                 content.background(.ultraThinMaterial, in: Circle())
-                    .background(tint ?? .clear, in: Circle())
             }
         }
     }
@@ -1474,15 +3089,10 @@ private struct DTMFKeypadView: View {
                             enteredDigits = String((enteredDigits + digit).suffix(18))
                             Task { await model.sendDTMF(digit) }
                         } label: {
-                            VStack(spacing: 1) {
-                                Text(digit).font(.system(size: 29, weight: .regular))
-                                Text(["2": "ABC", "3": "DEF", "4": "GHI", "5": "JKL",
-                                      "6": "MNO", "7": "PQRS", "8": "TUV", "9": "WXYZ"][digit] ?? " ")
-                                    .font(.caption2.weight(.semibold)).tracking(1.5)
-                                    .accessibilityHidden(true)
-                            }
-                            .frame(width: keySize, height: keySize)
-                            .contentShape(Circle())
+                            Text(digit)
+                                .font(.system(size: 29, weight: .medium, design: .rounded))
+                                .frame(width: keySize, height: keySize)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(DTMFGlassButtonStyle())
                         .accessibilityLabel("发送 DTMF \(digit)")
@@ -1538,7 +3148,7 @@ struct CompactSIMSelectionPanel: View {
     let select: (AndroidSIMSlot) -> Void
 
     static func title(for slot: AndroidSIMSlot) -> String {
-        let card = slot.slotIndex.map { "SIM \($0 + 1)" } ?? slot.label
+        let card = slot.displaySlotTitle
         if let carrier = slot.carrierName?.trimmingCharacters(in: .whitespacesAndNewlines), !carrier.isEmpty {
             return "\(card) · \(carrier)"
         }
@@ -1691,5 +3301,121 @@ enum PhoneRegionLookup {
         let slot = slotIndex.flatMap { $0 >= 0 ? "SIM \($0 + 1)" : nil }
         if let region { return [slot, region].compactMap { $0 }.joined(separator: " · ") }
         return fallbackSIM ?? slot
+    }
+}
+
+// Tick only during a known protection window; stop on expiry or when the view leaves.
+private struct SMSProtectionClock: ViewModifier {
+    let deadline: Date?
+    @Binding var date: Date
+
+    func body(content: Content) -> some View {
+        content.task(id: deadline) {
+            date = Date()
+            guard let deadline else { return }
+            while date < deadline, !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                date = Date()
+            }
+        }
+    }
+}
+
+private struct SMSSubmissionFeedbackLabel: View {
+    let feedback: SMSSubmissionFeedback
+    let date: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(feedback.message)
+            if feedback.remainingSeconds(at: date) > 0 {
+                Text("暂缓发送 · 还需等待 \(feedback.remainingSeconds(at: date)) 秒")
+                    .monospacedDigit()
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct SMSComposerHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// A native backdrop blur with a graded mask. No private variable-blur filters,
+/// scroll-driven snapshots or per-frame SwiftUI state updates are required.
+private struct SMSScrollEdgeBlur: UIViewRepresentable {
+    enum Edge { case top, bottom }
+    let edge: Edge
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func makeUIView(context: Context) -> Backdrop { Backdrop() }
+    func updateUIView(_ view: Backdrop, context: Context) {
+        view.effect = reduceTransparency ? nil : UIBlurEffect(style: .systemMaterial)
+        view.backgroundColor = reduceTransparency ? .systemBackground : .clear
+        view.fade.startPoint = CGPoint(x: 0.5, y: edge == .top ? 0 : 1)
+        view.fade.endPoint = CGPoint(x: 0.5, y: edge == .top ? 1 : 0)
+    }
+
+    final class Backdrop: UIVisualEffectView {
+        let fade = CAGradientLayer()
+        init() {
+            super.init(effect: nil)
+            isUserInteractionEnabled = false
+            accessibilityElementsHidden = true
+            fade.colors = [1.0, 1.0, 0.85, 0.35, 0.0].map { UIColor.black.withAlphaComponent($0).cgColor }
+            fade.locations = [0, 0.35, 0.65, 0.85, 1]
+            layer.mask = fade
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fade.frame = bounds
+            CATransaction.commit()
+        }
+    }
+}
+
+/// Register the actual chrome host with UIKit, so the collection view receives
+/// the same system soft-edge treatment as native list/navigation bars.
+@available(iOS 26.0, *)
+private struct SMSNativeEdgeContainer<Content: View>: UIViewControllerRepresentable {
+    @ObservedObject var source: SMSScrollEdgeSource
+    let edge: UIRectEdge
+    let returnMotion: SMSReturnMotion?
+    let content: Content
+
+    func makeUIViewController(context: Context) -> Host {
+        let host = Host(rootView: content)
+        host.sizingOptions = .intrinsicContentSize
+        host.loadViewIfNeeded()
+        host.view.backgroundColor = .clear
+        host.edgeInteraction.edge = edge
+        host.edgeInteraction.scrollView = source.scrollView
+        host.view.addInteraction(host.edgeInteraction)
+        returnMotion?.composerView = host.view
+        return host
+    }
+
+    func updateUIViewController(_ host: Host, context: Context) {
+        host.rootView = content
+        host.edgeInteraction.scrollView = source.scrollView
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Host, context: Context) -> CGSize? {
+        guard let width = proposal.width, width > 0 else { return nil }
+        return uiViewController.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+    }
+
+    final class Host: UIHostingController<Content> {
+        let edgeInteraction = UIScrollEdgeElementContainerInteraction()
     }
 }

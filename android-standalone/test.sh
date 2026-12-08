@@ -104,9 +104,9 @@ assert_contains "$B" 'active.recoveryRequest.request(' \
 
 assert_contains "$MANIFEST" 'package="com.airsim.phonecontrol.standalone"' \
   'standalone package id is missing'
-assert_contains "$MANIFEST" 'android:versionCode="142"' \
+assert_contains "$MANIFEST" 'android:versionCode="150"' \
   'standalone version code does not match the current candidate build'
-assert_contains "$MANIFEST" 'android:versionName="0.9.8.27"' \
+assert_contains "$MANIFEST" 'android:versionName="0.9.9"' \
   'standalone version name does not match the current Android candidate'
 assert_contains "$MANIFEST" 'com.airsim.phonecontrol.STANDALONE_AGENT' \
   'standalone runtime flag is missing'
@@ -139,4 +139,5 @@ if [ -z "$APKANALYZER" ]; then
 fi
 JAVA_HOME=${JAVA_HOME:-/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home} \
   "$APKANALYZER" manifest print "$APK" | python3 "$ROOT/test/verify_dialer_manifest.py"
+sh "$ROOT/../android/phone-control-app/test-local-phone.sh"
 echo "Standalone Bridge tests passed"

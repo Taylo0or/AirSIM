@@ -27,7 +27,14 @@ public final class CloudCallManagerTests {
         answerIdentityExpiryAndTerminalAreRechecked();
         incomingAnswerDoesNotRepeatUnknownSideEffect();
         incomingAnswerSuccessIsDeduplicated();
+        incomingAnswerWaitsForTheAudioBridge();
+        audioBridgeRefusalReachesTheIPhoneAsAnswerUnavailable();
+        audioBridgeProbeOutlastsAListenerRestart();
+        incomingAnswerRechecksAfterAudioProbe();
         answerSocketReplayDoesNotRestartMedia();
+        carrierActiveDoesNotWaitForPCMAndReplays();
+        carrierEventBypassesBlockedPCMAndHTTP();
+        carrierPollingRecoversDroppedEventWithoutPCM();
         cloudEarlyMediaTransitionsOnlyOnTelecomActive();
         System.out.println("CloudCallManagerTests passed");
     }
@@ -136,6 +143,103 @@ public final class CloudCallManagerTests {
         } finally { CallRepository.remove(call); }
     }
 
+    private static void incomingAnswerWaitsForTheAudioBridge() throws Exception {
+        int[] answers = {0};
+        var call = new android.telecom.Call(android.telecom.Call.STATE_RINGING, 0, "5550100") {
+            @Override public void answer(int videoState) { answers[0]++; super.answer(videoState); }
+        };
+        String id = CallRepository.add(call);
+        try (var f = new Fixture(id); var g = new GatewayFixture(f)) {
+            set(f.descriptor, "direction", "incoming");
+            set(g.gateway, "audioBridgeReady", (java.util.function.BooleanSupplier) () -> false);
+            var command = answerCommand();
+            var refused = g.gateway.executeCloudCommand(command);
+            check("failed".equals(refused.optString("status"))
+                    && "audio_bridge_unavailable".equals(refused.optString("error")) && answers[0] == 0,
+                    "no audio bridge: refuse without answering the carrier call");
+            set(g.gateway, "audioBridgeReady", (java.util.function.BooleanSupplier) () -> true);
+            check("completed".equals(g.gateway.executeCloudCommand(command).optString("status")) && answers[0] == 1,
+                    "refusal is not cached: the same queued answer works once the bridge is up");
+        } finally { CallRepository.remove(call); }
+    }
+
+    private static void audioBridgeRefusalReachesTheIPhoneAsAnswerUnavailable() throws Exception {
+        int[] answers = {0};
+        var call = new android.telecom.Call(android.telecom.Call.STATE_RINGING, 0, "5550100") {
+            @Override public void answer(int videoState) { answers[0]++; super.answer(videoState); }
+        };
+        String id = CallRepository.add(call);
+        try (var f = new Fixture(id); var g = new GatewayFixture(f)) {
+            set(f.descriptor, "direction", "incoming");
+            set(g.gateway, "audioBridgeReady", (java.util.function.BooleanSupplier) () -> false);
+            var executor = new QueuedExecutor(); set(f.manager, "sessions", executor);
+            Object session = f.active();
+            var socket = controlSocket(mediaAnswer(answerCommand())); set(session, "webSocket", socket);
+            readControl(session, socket);
+            check(socket.text.stream().anyMatch(v -> v.contains("\"answer_unavailable\"")
+                    && v.contains("audio_bridge_unavailable")), "the iPhone learns why Android refused");
+            check(socket.text.stream().noneMatch(v -> v.contains("action_error") || v.contains("answer_ok")),
+                    "no generic error and no answer ACK");
+            check(answers[0] == 0 && executor.tasks == 0, "no carrier answer and no PCM loop");
+        } finally { CallRepository.remove(call); }
+    }
+
+    /** The bridge listener restarts with a 250 ms backoff; one failed probe is not a dead bridge. */
+    private static void audioBridgeProbeOutlastsAListenerRestart() {
+        int[] probes = {0};
+        check(StandaloneAgentGateway.probeWithRetries(() -> ++probes[0] == 3, 3, 1) && probes[0] == 3,
+                "a listener back on the third probe is ready");
+        probes[0] = 0;
+        check(!StandaloneAgentGateway.probeWithRetries(() -> { probes[0]++; return false; }, 3, 1) && probes[0] == 3,
+                "a dead bridge is refused after three probes");
+        probes[0] = 0;
+        long started = System.nanoTime();
+        check(StandaloneAgentGateway.probeWithRetries(() -> { probes[0]++; return true; }, 3, 5_000) && probes[0] == 1
+                && System.nanoTime() - started < 1_000_000_000L, "a ready bridge is probed once and never waits");
+    }
+
+    private static void incomingAnswerRechecksAfterAudioProbe() throws Exception {
+        for (String change : new String[]{"expired", "configuration", "ended", "active", "replaced"}) {
+            int[] answers = {0};
+            boolean[] current = {true};
+            var call = new android.telecom.Call(android.telecom.Call.STATE_RINGING, 0, "5550100") {
+                @Override public void answer(int videoState) { answers[0]++; super.answer(videoState); }
+            };
+            String id = CallRepository.add(call);
+            try (var f = new Fixture(id); var g = new GatewayFixture(f)) {
+                set(f.descriptor, "direction", "incoming");
+                var command = answerCommand();
+                set(g.gateway, "audioBridgeReady", (java.util.function.BooleanSupplier) () -> {
+                    try {
+                        switch (change) {
+                            case "expired" -> {
+                                var attempts = (java.util.Map<?, ?>)field(g.gateway, "answerAttempts");
+                                set(attempts.get(command.getString("command_id")), "expiresAt", java.time.Instant.now().minusSeconds(1));
+                            }
+                            case "configuration" -> current[0] = false;
+                            case "ended" -> call.setStateForTest(android.telecom.Call.STATE_DISCONNECTED);
+                            case "active" -> call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+                            case "replaced" -> set(f.descriptor, "generation", 2L);
+                        }
+                        return true;
+                    } catch (Exception error) { throw new AssertionError(error); }
+                });
+                var result = g.gateway.executeCloudCommand(command, () -> current[0]);
+                String expected = switch (change) {
+                    case "expired" -> "command_expired";
+                    case "configuration" -> "command_configuration_changed";
+                    case "ended" -> "call_ended";
+                    case "replaced" -> "call_mismatch";
+                    default -> "";
+                };
+                check(expected.equals(result.optString("error")) && answers[0] == 0,
+                        "must recheck " + change + " after waiting for the bridge, without another answer");
+                if (change.equals("active")) check("completed".equals(result.optString("status")),
+                        "an already active call confirms without answering again");
+            } finally { CallRepository.remove(call); }
+        }
+    }
+
     private static void incomingAnswerDoesNotRepeatUnknownSideEffect() throws Exception {
         int[] answers = {0};
         var call = new android.telecom.Call(android.telecom.Call.STATE_RINGING, 0, "5550100") {
@@ -216,6 +320,8 @@ public final class CloudCallManagerTests {
             context.setSystemService(android.app.role.RoleManager.class, new android.app.role.RoleManager());
             var ctor = StandaloneAgentGateway.class.getDeclaredConstructor(android.content.Context.class); ctor.setAccessible(true);
             gateway = ctor.newInstance(context);
+            // Tests never reach the real 127.0.0.1:7580 bridge; individual cases turn it off.
+            set(gateway, "audioBridgeReady", (java.util.function.BooleanSupplier) () -> true);
             mediaSingleton.set(null, f.manager); gatewaySingleton.set(null, gateway);
         }
         public void close() throws Exception {
@@ -236,6 +342,109 @@ public final class CloudCallManagerTests {
         var legacy = incoming.invoke(null, registration, "legacy-id");
         check(field(legacy, "callID").equals("legacy-id"), "Legacy control identity stays unchanged");
         check(java.util.UUID.fromString((String) field(legacy, "callUUID")) != null, "Legacy still gets valid CallKit UUID");
+    }
+
+    private static long activeCount(StandaloneWebSocket socket) {
+        return socket.text.stream().filter(v -> v.contains("\"status\":\"active\"")).count();
+    }
+
+    private static void carrierActiveDoesNotWaitForPCMAndReplays() throws Exception {
+        var call = new android.telecom.Call(android.telecom.Call.STATE_DIALING, 1, "5550100");
+        String id = CallRepository.add(call);
+        try (var f = new Fixture(id); var g = new GatewayFixture(f)) {
+            var executor = new QueuedExecutor();
+            set(f.manager, "sessions", executor); // PCM never runs or becomes ready.
+            Object session = f.active();
+            var owner = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", owner);
+            readControl(session, owner);
+            check(activeCount(owner) == 0, "answer_ok while dialing is not carrier ACTIVE");
+            call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+            var replay = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", replay);
+            readControl(session, replay);
+            check(activeCount(replay) == 1, "reconnected client must recover carrier ACTIVE without PCM READY");
+            var fact = replay.text.stream().map(JSONObject::new).filter(v -> "active".equals(v.optString("status"))).findFirst().orElseThrow();
+            check("new-cloud-call".equals(fact.optString("call_id"))
+                    && field(f.descriptor, "callUUID").equals(fact.optString("call_uuid"))
+                    && fact.optLong("generation") == 1, "carrier fact carries exact session identity");
+            check(field(session, "pcm") == null, "ACTIVE does not claim PCM is ready");
+            call.setStateForTest(android.telecom.Call.STATE_DISCONNECTED);
+            var late = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", late);
+            readControl(session, late);
+            check(activeCount(late) == 0, "ended call cannot replay ACTIVE");
+        } finally { CallRepository.remove(call); }
+    }
+
+    private static void carrierEventBypassesBlockedPCMAndHTTP() throws Exception {
+        RuntimeMode.standalone = true;
+        var call = new android.telecom.Call(android.telecom.Call.STATE_DIALING, 1, "5550100");
+        String id = CallRepository.add(call);
+        var threads = java.util.concurrent.Executors.newCachedThreadPool();
+        try (var f = new Fixture(id); var g = new GatewayFixture(f);
+             var server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            set(f.manager, "pcmEndpoint", new java.net.InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
+            set(f.manager, "sessions", new QueuedExecutor());
+            Object session = f.active();
+            var owner = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", owner);
+            readControl(session, owner);
+            var run = session.getClass().getDeclaredMethod("runPCM", StandaloneWebSocket.class); run.setAccessible(true);
+            var pump = threads.submit(() -> { try { run.invoke(session, owner); } catch (Exception e) { throw new RuntimeException(e); } });
+            server.setSoTimeout(3000);
+            try (var bridge = server.accept()) {
+                check(new String(bridge.getInputStream().readNBytes(11), java.nio.charset.StandardCharsets.US_ASCII).equals("AIRSIMRX01\n"), "early PCM handshake begins");
+                // Do not send AIRSIMREADY: the PCM thread is blocked while Telecom connects.
+                call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+                f.relay.failCallState = true;
+                try { f.manager.handleCallEvent(registration(), event(id, "outgoing", "active"), f.relay); }
+                catch (java.io.IOException expected) {}
+                check(activeCount(owner) == 1, "carrier ACTIVE must precede blocked audio and failed HTTP");
+                f.relay.failCallState = false;
+                f.manager.handleCallEvent(registration(), event(id, "outgoing", "active"), f.relay);
+                check(activeCount(owner) == 1, "duplicate carrier event must not restart iPhone audio");
+                f.manager.handleCallEvent(registration(), event("other-call", "outgoing", "active"), f.relay);
+                check(activeCount(owner) == 1, "another call cannot promote current session");
+                // A stale queued active event must recheck the actual carrier state.
+                call.setStateForTest(android.telecom.Call.STATE_DISCONNECTED);
+                var replacement = controlSocket(mediaAnswer(answerCommand()));
+                set(session, "webSocket", replacement);
+                f.manager.handleCallEvent(registration(), event(id, "outgoing", "active"), f.relay);
+                check(activeCount(replacement) == 0, "late event cannot revive ended carrier call");
+                ((java.io.Closeable)session).close();
+            }
+            pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } finally { CallRepository.remove(call); RuntimeMode.standalone = false; threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
+    }
+
+    private static void carrierPollingRecoversDroppedEventWithoutPCM() throws Exception {
+        var call = new android.telecom.Call(android.telecom.Call.STATE_ACTIVE, 1, "5550100");
+        String id = CallRepository.add(call);
+        var threads = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var f = new Fixture(id);
+             var server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            set(f.manager, "pcmEndpoint", new java.net.InetSocketAddress(server.getInetAddress(), server.getLocalPort()));
+            Object session = f.active();
+            var owner = controlSocket(mediaAnswer(answerCommand()));
+            set(session, "webSocket", owner);
+            set(session, "mediaStarted", true);
+            var run = session.getClass().getDeclaredMethod("runPCM", StandaloneWebSocket.class); run.setAccessible(true);
+            var pump = threads.submit(() -> { try { run.invoke(session, owner); } catch (Exception e) { throw new RuntimeException(e); } });
+            server.setSoTimeout(3000);
+            try (var bridge = server.accept()) {
+                await(() -> activeCount(owner) == 1, "PCM polling recovers missing carrier event before READY");
+                check(owner.frames.get() == 0 && field(session, "pcm") == null, "no audio fabricated while bridge handshake blocks");
+                RelayEgressGate.shared.disableAndDrain(1000);
+                RelayEgressGate.shared.enableAfterRestore();
+                var replacement = controlSocket(mediaAnswer(answerCommand()));
+                set(session, "webSocket", replacement);
+                f.manager.handleCallEvent(registration(), event(id, "outgoing", "active"), f.relay);
+                check(activeCount(replacement) == 0, "old relay generation cannot publish after configuration restore");
+                ((java.io.Closeable)session).close();
+            }
+            pump.get(3, java.util.concurrent.TimeUnit.SECONDS);
+        } finally { CallRepository.remove(call); RelayEgressGate.shared.enableAfterRestore(); threads.shutdownNow(); threads.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS); }
     }
 
     private static void cloudEarlyMediaTransitionsOnlyOnTelecomActive() throws Exception {

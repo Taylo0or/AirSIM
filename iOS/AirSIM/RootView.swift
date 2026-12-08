@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Intents
 
 enum SystemCommunicationDestination: Equatable {
     case call(String)
@@ -27,6 +28,80 @@ enum SystemCommunicationURL {
     }
 }
 
+/// Phone / Contacts and CallKit Recents hand off an Intents interaction, not
+/// necessarily a tel: URL. Only use the selected handle; never guess a contact's
+/// first number, a call-record identifier, or the previous dial-pad contents.
+enum SystemCallingIntent {
+    static let startCallActivity = "INStartCallIntent"
+    static let startAudioCallActivity = "INStartAudioCallIntent"
+
+    enum HandoffError: LocalizedError {
+        case unsupportedCall, missingNumber
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedCall: return "AirSIM 仅支持普通语音通话，请选择电话号码后重试。"
+            case .missingNumber: return "系统未提供可拨打的单个电话号码，请在 AirSIM 中选择号码后重试。"
+            }
+        }
+    }
+
+    static func number(from activity: NSUserActivity) throws -> String {
+        guard [startCallActivity, startAudioCallActivity].contains(activity.activityType) else {
+            throw HandoffError.unsupportedCall
+        }
+        return try number(from: activity.interaction?.intent)
+    }
+
+    static func number(from intent: INIntent?) throws -> String {
+        let contacts: [INPerson]?
+        let destination: INCallDestinationType
+        if let intent = intent as? INStartCallIntent {
+            guard intent.callCapability == .audioCall || intent.callCapability == .unknown else {
+                throw HandoffError.unsupportedCall
+            }
+            destination = intent.destinationType
+            if let selected = intent.contacts, !selected.isEmpty {
+                contacts = selected
+            } else {
+                let record = intent.callRecordToCallBack
+                guard record?.callCapability != .videoCall else { throw HandoffError.unsupportedCall }
+                contacts = record?.participants
+            }
+        } else if let intent = intent as? INStartAudioCallIntent {
+            // Still delivered by some system Phone / Recents versions.
+            destination = intent.destinationType
+            contacts = intent.contacts
+        } else {
+            throw HandoffError.unsupportedCall
+        }
+        switch destination {
+        case .normal, .unknown, .callBack, .redial: break
+        default: throw HandoffError.unsupportedCall
+        }
+        guard let contacts, contacts.count == 1,
+              let handle = contacts.first?.personHandle,
+              handle.type == .phoneNumber || handle.type == .unknown,
+              let value = handle.value, let number = normalizedNumber(value) else {
+            throw HandoffError.missingNumber
+        }
+        return number
+    }
+
+    static func normalizedNumber(_ raw: String) -> String? {
+        // Remove visual phone formatting only. Do not strip URI domains,
+        // extensions, pause/wait sequences, letters or control characters.
+        guard !raw.isEmpty, raw.count <= 256 else { return nil }
+        let formatting = CharacterSet(charactersIn: " ()-.\u{00a0}\u{202f}")
+        let dialCharacters = CharacterSet(charactersIn: "+*#0123456789")
+        guard raw.unicodeScalars.allSatisfy({ formatting.contains($0) || dialCharacters.contains($0) }) else { return nil }
+        let number = String(raw.unicodeScalars.filter { !formatting.contains($0) })
+        guard !number.isEmpty, number.count <= 82,
+              !number.dropFirst().contains("+"), number != "+" else { return nil }
+        return number
+    }
+}
+
 /// Destinations of the app shell (首页 / 通话 segments / 短信 / 我的); raw values are persisted.
 enum PhoneTab: String, CaseIterable, Identifiable {
     case home = "首页"
@@ -41,9 +116,47 @@ enum PhoneTab: String, CaseIterable, Identifiable {
 }
 
 
+/// Browsing the app is a presentation choice, independent of call/media ownership.
+/// Keep it scoped to one session so a later incoming call cannot inherit it.
+struct CallBrowsingState: Equatable {
+    private(set) var minimizedSessionID: String?
+
+    static func sessionID(lifecycle: CallLifecycleSnapshot, fallbackCallID: String?) -> String? {
+        if lifecycle.state.representsCall, lifecycle.state != .ending,
+           let uuid = lifecycle.callUUID {
+            return "call:\(uuid.uuidString)"
+        }
+        return fallbackCallID.map { "record:\($0)" }
+    }
+
+    func isMinimized(sessionID: String?) -> Bool {
+        guard let sessionID else { return false }
+        return minimizedSessionID == sessionID
+    }
+
+    mutating func minimize(sessionID: String?) { minimizedSessionID = sessionID }
+    mutating func restore() { minimizedSessionID = nil }
+
+    mutating func reconcile(sessionID: String?) {
+        if minimizedSessionID != sessionID { restore() }
+    }
+}
+
+private struct InAppCallOverlayVisibleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var inAppCallOverlayVisible: Bool {
+        get { self[InAppCallOverlayVisibleKey.self] }
+        set { self[InAppCallOverlayVisibleKey.self] = newValue }
+    }
+}
+
 /// 五个主要目的地使用系统 TabView；iOS 26 原生标签栏负责 Liquid Glass、
 /// 长按放大与选中态交互，避免分页手势和自绘按钮争抢横向滑动。
 struct RootView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var appUpdates: AppUpdateController
@@ -51,11 +164,14 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appUpdatePresentation: AppUpdatePresentation?
     @AppStorage("airsim.selected-tab") private var selectedTabRawValue = PhoneTab.home.rawValue
-    @State private var collapsedCallID: String?
     @State private var callbackSIMRequest: CallbackSIMDialRequest?
+    @State private var dialRequestInFlight = false
     @State private var pendingSMSRecipient: String?
     @State private var conversationSender: String?
     @State private var showingConversation = false
+    @State private var smsReturnMotion = SMSReturnMotion()
+    @State private var callBrowsing = CallBrowsingState()
+    @State private var messageListState = SMSConversationListState()
     @AppStorage("airsim.first-connection-complete") private var firstConnectionComplete = false
 
     private var presentedCall: CallRecord? {
@@ -66,55 +182,35 @@ struct RootView: View {
         return model.inAppPresentedCall
     }
 
-    private func callReturnBar(_ call: CallRecord) -> some View {
-        Button { collapsedCallID = nil } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "phone.fill")
-                Text("返回通话")
-                Text(model.contacts.displayName(for: call.number)).monospacedDigit().lineLimit(1)
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.up")
-            }
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .foregroundStyle(.white)
-            .background(Color.green, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 6)
-        .background(Color(uiColor: WarmPalette.background))
-        .accessibilityIdentifier("call.restore")
+    private var callSessionID: String? {
+        CallBrowsingState.sessionID(lifecycle: model.callLifecycleSnapshot,
+                                    fallbackCallID: presentedCall?.id)
     }
 
-    private var callSurfaceVisible: Bool {
-        guard let call = presentedCall else { return false }
-        // A new incoming state must never remain hidden by an earlier collapse.
-        return CallSurfaceContent(state: call.state).phase == .incoming || collapsedCallID != call.id
+    private var callOverlayVisible: Bool {
+        presentedCall != nil && !callBrowsing.isMinimized(sessionID: callSessionID)
     }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
-                // A collapsed call pushes the shell down instead of covering its page titles.
-                if let call = presentedCall, !callSurfaceVisible { callReturnBar(call) }
+                // Upstream's call collapse (0.9.8.29); the bar pushes the fork's shell down.
+                if let call = presentedCall, callBrowsing.isMinimized(sessionID: callSessionID) {
+                    MinimizedCallBar(call: call, onRestore: restoreCall)
+                        .zIndex(1)
+                }
                 WarmShellView(phoneTab: tabBinding, pendingSMSRecipient: $pendingSMSRecipient,
                               conversationSender: $conversationSender, showingConversation: $showingConversation,
                               onCall: dial, onMessage: composeMessage, openConversation: showSMSConversation)
             }
-                // Keep navigation state, but hide the shell from rendering, hit testing
-                // and VoiceOver while the in-app call surface is on top.
-                .opacity(callSurfaceVisible ? 0 : 1)
-                .allowsHitTesting(!callSurfaceVisible)
-                .accessibilityHidden(callSurfaceVisible)
-                .tint(settings.theme.accent)
+            .tint(settings.theme.accent)
+            .environment(\.inAppCallOverlayVisible, callOverlayVisible)
+            .opacity(callOverlayVisible ? 0 : 1)
+            .allowsHitTesting(!callOverlayVisible)
+            .accessibilityHidden(callOverlayVisible)
 
-            if let call = presentedCall {
-                ActiveCallView(call: call, isPresented: callSurfaceVisible,
-                               onMinimize: { collapsedCallID = call.id })
-                    // Keep the same call view mounted; collapse changes presentation only.
-                    .opacity(callSurfaceVisible ? 1 : 0)
-                    .allowsHitTesting(callSurfaceVisible)
-                    .accessibilityHidden(!callSurfaceVisible)
+            if let call = presentedCall, callOverlayVisible {
+                ActiveCallView(call: call, onMinimize: minimizeCall, onOpenMessages: openMessagesDuringCall)
                     .zIndex(1)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
             }
@@ -125,8 +221,16 @@ struct RootView: View {
             if inCall { callbackSIMRequest = nil }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.inAppPresentedCall?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: callOverlayVisible)
+        .onChange(of: callSessionID) { callBrowsing.reconcile(sessionID: $0) }
+        .onChange(of: callOverlayVisible) { visible in
+            if visible {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
+        }
         .preferredColorScheme(settings.appearance.colorScheme)
-        .onChange(of: presentedCall?.id) { _ in collapsedCallID = nil }
+        .environment(\.locale, settings.language == .system ? .autoupdatingCurrent
+                     : Locale(identifier: settings.language == .en ? "en_US" : "zh_CN"))
         .safeAreaInset(edge: .top, spacing: 0) {
             if let reminder = model.otherDeviceCallReminders.first {
                 Button {
@@ -153,6 +257,8 @@ struct RootView: View {
                 .environmentObject(model)
         }
         .onOpenURL(perform: handleSystemCommunicationURL)
+        .onContinueUserActivity(SystemCallingIntent.startCallActivity, perform: handleSystemCallingActivity)
+        .onContinueUserActivity(SystemCallingIntent.startAudioCallActivity, perform: handleSystemCallingActivity)
         .fullScreenCover(item: $appUpdatePresentation, onDismiss: presentAppUpdateIfIdle) { presentation in
             AppUpdateSheet(presentation: presentation, updates: appUpdates)
         }
@@ -161,15 +267,21 @@ struct RootView: View {
             presentAppUpdateIfIdle()
             if firstConnectionComplete && appUpdateCallIdle {
                 _ = await appUpdates.check(manual: false)
+                if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
                 presentAppUpdateIfIdle()
             }
         }
         .onChange(of: appUpdates.needsNotes) { _ in presentAppUpdateIfIdle() }
         .onChange(of: appUpdates.pendingUpdate) { _ in presentAppUpdateIfIdle() }
+        .onChange(of: appUpdates.pendingAndroidRelease) { _ in presentAppUpdateIfIdle() }
         .onChange(of: selectedTabRawValue) { _ in presentAppUpdateIfIdle() }
         .onChange(of: firstConnectionComplete) { complete in
             if complete && scenePhase == .active && appUpdateCallIdle {
-                Task { _ = await appUpdates.check(manual: false); presentAppUpdateIfIdle() }
+                Task {
+                    _ = await appUpdates.check(manual: false)
+                    if appUpdateCallIdle { await appUpdates.checkAndroid(manual: false) }
+                    presentAppUpdateIfIdle()
+                }
             }
         }
         .onChange(of: model.inAppPresentedCall?.id) { _ in handleAppUpdateCallChange() }
@@ -190,23 +302,67 @@ struct RootView: View {
             let sender = IncomingSMSPresentationRequest.consume()
                 ?? notification.userInfo?["sender"] as? String
             guard let sender else {
-                selectedTab = .messages
+                openMessagesDuringCall()
                 return
             }
             openSMSConversation(sender)
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenIncomingCall)) { _ in
+            callBrowsing.restore()
             model.presentCurrentCallInApp()
         }
         .onReceive(NotificationCenter.default.publisher(for: .airsimOpenOtherAndroidCall)) { notification in
             let info = OtherAndroidCallPresentationRequest.consume() ?? notification.userInfo ?? [:]
             _ = model.openOtherDeviceCallNotification(info)
         }
-        .alert(L10n.t("错误"), isPresented: errorBinding) {
-            Button("OK") { model.errorMessage = nil }
+        .alert(L10n.t(model.errorMessage?.hasPrefix("短信") == true ? "短信提示" : "错误"), isPresented: errorBinding) {
+            Button(L10n.t("确定")) { model.errorMessage = nil }
         } message: {
             Text(model.errorMessage ?? "")
         }
+    }
+
+    private var usesSplitMessages: Bool {
+        if #available(iOS 17.0, *) { return horizontalSizeClass == .regular }
+        return false
+    }
+
+    @ViewBuilder
+    private var messagesTab: some View {
+        if #available(iOS 17.0, *), usesSplitMessages {
+            NavigationSplitView {
+                messagesList.navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
+            } detail: {
+                if let sender = conversationSender, showingConversation {
+                    MessageThreadView(sender: sender, usesSystemBack: false, onBack: { showingConversation = false })
+                        .id(sender)
+                } else {
+                    ContentUnavailableView("选择一段对话", systemImage: "message",
+                        description: Text("从左侧选择短信，或新建一条短信。"))
+                }
+            }
+            .navigationSplitViewStyle(.balanced)
+        } else {
+            NavigationStack {
+                messagesList
+                    .background(SMSListReturnTransition(motion: smsReturnMotion))
+                    .navigationDestination(isPresented: $showingConversation) {
+                        if let sender = conversationSender {
+                            MessageThreadView(sender: sender, returnMotion: smsReturnMotion,
+                                              onBack: { showingConversation = false })
+                                .id(sender)
+                                .toolbar(.hidden, for: .tabBar)
+                        }
+                    }
+            }
+        }
+    }
+
+    private var messagesList: some View {
+        MessagesView(pendingRecipient: $pendingSMSRecipient, state: $messageListState,
+                     openConversation: showSMSConversation)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { SMSConversationListToolbar(state: $messageListState) }
     }
 
     private var errorBinding: Binding<Bool> {
@@ -225,6 +381,9 @@ struct RootView: View {
         } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
                   let candidate = appUpdates.pendingUpdate {
             appUpdatePresentation = .result(.init(message: "发现应用新版本", candidate: candidate))
+        } else if firstConnectionComplete && selectedTabRawValue == PhoneTab.dial.rawValue,
+                  let candidate = appUpdates.pendingAndroidRelease {
+            appUpdatePresentation = .android(candidate)
         }
     }
 
@@ -250,6 +409,25 @@ struct RootView: View {
         nonmutating set { selectedTabRawValue = newValue.rawValue }
     }
 
+    private func dialRecentCall(_ call: CallRecord) {
+        guard let number = RecentCallDialPolicy.numberToDial(call.number) else { return }
+        guard let line = model.recentCallDialTarget(for: call) else {
+            // Missing/obsolete history uses precisely the ordinary dial-pad route,
+            // including its currently selected phone and SIM, without a history alert.
+            dialUsingCurrentSIM(number)
+            return
+        }
+        guard !dialRequestInFlight else { return }
+        dialRequestInFlight = true
+        showingConversation = false
+        model.numberInput = number
+        selectedTab = .dial
+        Task {
+            defer { dialRequestInFlight = false }
+            await model.dial(line: line)
+        }
+    }
+
     private func dial(_ number: String) {
         let agentID = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id
         if let agentID {
@@ -263,38 +441,74 @@ struct RootView: View {
     }
 
     private func confirmCallbackSIM(_ request: CallbackSIMDialRequest, _ slot: AndroidSIMSlot) {
-        let agentID = AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id
+        let agentID = request.usesOriginalDevice ? request.agentID
+            : (AndroidAgentBindingPreference.selected() ?? model.currentAndroidAgent?.id)
         guard request.permits(agentID: agentID, liveSlots: agentID.map { model.simSlots(for: $0) } ?? [],
                               slotID: slot.id, callInProgress: model.callLifecycleSnapshot.state.representsCall || model.pendingOutgoingCall != nil) else {
             callbackSIMRequest = nil
             model.errorMessage = "设备或 SIM 卡已变化，请重新选择后拨号"
             return
         }
-        model.selectSIMSlot(slot.id, for: request.agentID)
         callbackSIMRequest = nil
-        dialUsingCurrentSIM(request.number)
+        if request.usesOriginalDevice {
+            guard PairedAndroidDeviceStore.permits(request.agentID),
+                  model.pairedDeviceRecords.contains(where: { $0.id == request.agentID }) else {
+                model.errorMessage = RecentCallDialError.missingDevice.localizedDescription
+                return
+            }
+            showingConversation = false
+            model.numberInput = request.number
+            selectedTab = .dial
+            let line = RecentCallDialTarget(agentID: request.agentID, simAccount: slot.id, slotIndex: slot.slotIndex)
+            Task { await model.dial(line: line) }
+        } else {
+            model.selectSIMSlot(slot.id, for: request.agentID)
+            dialUsingCurrentSIM(request.number)
+        }
     }
 
     private func dialUsingCurrentSIM(_ number: String) {
+        guard !dialRequestInFlight else { return }
+        // Claim the submission before scheduling the task, so another system
+        // callback cannot overwrite numberInput before AppModel snapshots it.
+        dialRequestInFlight = true
         showingConversation = false
         model.numberInput = number
         selectedTab = .dial
-        Task { await model.dial() }
+        Task {
+            defer { dialRequestInFlight = false }
+            await model.dial()
+        }
     }
 
     private func composeMessage(_ number: String) {
+        minimizeCall()
         showingConversation = false
         pendingSMSRecipient = number
         selectedTab = .messages
     }
 
     private func openSMSConversation(_ sender: String) {
+        minimizeCall()
         model.reloadMessagesFromLocalStore()
         showSMSConversation(sender)
     }
 
-    private func showSMSConversation(_ sender: String) {
+    private func minimizeCall() {
+        callBrowsing.minimize(sessionID: callSessionID)
+    }
+
+    private func restoreCall() {
+        callBrowsing.restore()
+    }
+
+    private func openMessagesDuringCall() {
+        minimizeCall()
         selectedTab = .messages
+    }
+
+    private func showSMSConversation(_ sender: String) {
+        if selectedTab != .messages { selectedTab = .messages }
         conversationSender = sender
         showingConversation = true
     }
@@ -312,7 +526,7 @@ struct RootView: View {
             switch target.destination {
             case .status: selectedTab = .settings
             case .dial: selectedTab = .dial
-            case .messages: selectedTab = .messages
+            case .messages: openMessagesDuringCall()
             case .contacts: selectedTab = .contacts
             case .recents: selectedTab = .recents
             }
@@ -320,7 +534,7 @@ struct RootView: View {
         }
         switch SystemCommunicationURL.destination(for: url) {
         case let .call(number):
-            dial(number)
+            handleSystemCallNumber(SystemCallingIntent.normalizedNumber(number))
         case let .message(recipient):
             composeMessage(recipient)
         case let .liveActivity(action, callID):
@@ -329,6 +543,131 @@ struct RootView: View {
             Task { _ = await model.performLiveActivityAction(action, callID: callID) }
         case nil:
             break
+        }
+    }
+
+    private func handleSystemCallingActivity(_ activity: NSUserActivity) {
+        do {
+            handleSystemCallNumber(try SystemCallingIntent.number(from: activity))
+        } catch {
+            model.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleSystemCallNumber(_ number: String?) {
+        // Handoff must not replace a call, an in-flight request, or an open SIM
+        // choice. AppModel and CallKit retain their existing submission guards.
+        guard !dialRequestInFlight, callbackSIMRequest == nil,
+              model.pendingOutgoingCall == nil,
+              !model.callLifecycleSnapshot.state.representsCall,
+              !CallKitController.shared.managesCurrentCall,
+              !IPhoneCloudCallSession.shared.hasActiveCall else { return }
+        guard let number else {
+            model.errorMessage = SystemCallingIntent.HandoffError.missingNumber.localizedDescription
+            return
+        }
+        dial(number)
+    }
+}
+
+@MainActor
+final class SMSReturnMotion {
+    weak var composerView: UIView?
+}
+
+/// Hand the bottom controls off during the native pop, including its reversal
+/// when an edge drag is cancelled.
+private struct SMSListReturnTransition: UIViewControllerRepresentable {
+    let motion: SMSReturnMotion
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(motion: motion)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.motion = motion
+        controller.reduceMotion = context.environment.accessibilityReduceMotion
+    }
+
+    final class Controller: UIViewController {
+        var motion: SMSReturnMotion
+        var reduceMotion = false
+
+        init(motion: SMSReturnMotion) {
+            self.motion = motion
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func loadView() {
+            view = UIView()
+            view.isUserInteractionEnabled = false
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            guard let transition = transitionCoordinator,
+                  let tabs = tabBarController else { return }
+            let bar = tabs.tabBar
+            let hiddenByController: Bool
+            if #available(iOS 18.0, *) { hiddenByController = tabs.isTabBarHidden }
+            else { hiddenByController = false }
+
+            let composer = motion.composerView.flatMap { view -> UIView? in
+                guard let outgoing = transition.viewController(forKey: .from)?.viewIfLoaded,
+                      view.isDescendant(of: outgoing) else { return nil }
+                return view
+            }
+            let animatesBars = animated && !reduceMotion && !UIAccessibility.isReduceMotionEnabled
+            let composerAlpha = composer?.alpha ?? 1
+            // Revealing the tab bar changes the outgoing host's safe area.
+            // Keep its visible controls in the pre-transition screen position,
+            // just as UINavigationBar keeps its outgoing item during a pop.
+            // The real editor (and its draft/focus) stays in its original host.
+            let composerSnapshot = composer.flatMap { view -> UIView? in
+                guard animated, let snapshot = view.snapshotView(afterScreenUpdates: false) else { return nil }
+                snapshot.frame = view.convert(view.bounds, to: tabs.view)
+                snapshot.isUserInteractionEnabled = false
+                snapshot.accessibilityElementsHidden = true
+                tabs.view.addSubview(snapshot)
+                return snapshot
+            }
+            if composerSnapshot != nil { composer?.alpha = 0 }
+
+            UIView.performWithoutAnimation {
+                if #available(iOS 18.0, *), hiddenByController {
+                    tabs.setTabBarHidden(false, animated: false)
+                }
+                bar.isHidden = false
+                bar.alpha = animatesBars ? 0 : 1
+            }
+
+            let queued = transition.animateAlongsideTransition(in: tabs.view, animation: { _ in
+                bar.alpha = 1
+                composerSnapshot?.alpha = 0
+            }, completion: { context in
+                UIView.performWithoutAnimation {
+                    if context.isCancelled {
+                        if #available(iOS 18.0, *), hiddenByController {
+                            tabs.setTabBarHidden(true, animated: false)
+                        } else {
+                            bar.isHidden = true
+                        }
+                    }
+                    bar.alpha = 1
+                    // Apply restored insets before revealing the actual input
+                    // after a cancelled edge gesture, avoiding a second jump.
+                    tabs.view.layoutIfNeeded()
+                    composer?.alpha = composerAlpha
+                    composerSnapshot?.removeFromSuperview()
+                }
+            })
+            if !queued {
+                bar.alpha = 1
+                composer?.alpha = composerAlpha
+                composerSnapshot?.removeFromSuperview()
+            }
         }
     }
 }
@@ -426,6 +765,7 @@ struct CallbackSIMDialRequest: Identifiable {
     let agentID: String
     let number: String
     let slots: [AndroidSIMSlot]
+    var usesOriginalDevice = false
     func permits(agentID current: String?, liveSlots: [AndroidSIMSlot], slotID: String, callInProgress: Bool) -> Bool {
         !callInProgress && current == agentID && slots.contains { $0.id == slotID }
             && liveSlots.contains { $0.id == slotID }
@@ -441,10 +781,61 @@ private struct CallbackSIMDialChoice: ViewModifier {
             Color.clear.frame(width: 1, height: 1)
                 .popover(item: $request) { captured in
                     CompactSIMSelectionPanel(slots: captured.slots,
-                        selectedID: model.selectedSIMSlotID(for: captured.agentID), title: "拨号用卡") { slot in
+                        selectedID: model.selectedSIMSlotID(for: captured.agentID), title: captured.usesOriginalDevice ? "原通话卡槽不明确，请选择回拨用卡" : "拨号用卡") { slot in
                         choose(captured, slot)
                     }.compactSIMPopoverPresentation()
                 }
         }
+    }
+}
+
+
+// MARK: - Upstream toolbar glass (restored for upstream PhoneViews; the fork had dropped it)
+
+private struct PhoneToolbarGlassMorph: ViewModifier {
+    let id: String
+    @Namespace private var glassNamespace
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 14) {
+                content
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Capsule())
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffectID(id, in: glassNamespace)
+                    .glassEffectTransition(.materialize)
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.82)))
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func phoneToolbarGlassMorph(id: String) -> some View {
+        modifier(PhoneToolbarGlassMorph(id: id))
+    }
+}
+
+/// iOS 26 隐藏导航栏自动生成的共享按钮背景，再使用上面的单层可变形玻璃；
+/// 旧系统继续交给 ToolbarItem 使用平台默认样式。
+@ToolbarContentBuilder
+func phoneMorphingToolbarItem<Content: View>(
+    placement: ToolbarItemPlacement,
+    id: String,
+    @ViewBuilder content: () -> Content
+) -> some ToolbarContent {
+    if #available(iOS 26.0, *) {
+        ToolbarItem(placement: placement) {
+            content().phoneToolbarGlassMorph(id: id)
+        }
+        .sharedBackgroundVisibility(.hidden)
+    } else {
+        ToolbarItem(placement: placement, content: content)
     }
 }

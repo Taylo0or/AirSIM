@@ -4,8 +4,9 @@ import WebKit
 enum AppUpdatePresentation: Identifiable {
     case notes
     case result(AppUpdateResult)
+    case android(AndroidStandaloneRelease)
     var id: String {
-        switch self { case .notes: return "notes"; case .result: return "result" }
+        switch self { case .notes: return "notes"; case .result: return "result"; case .android: return "android" }
     }
 }
 
@@ -13,6 +14,20 @@ enum AppReleaseNotes {
     // Bundled: showing installed-version notes never needs GitHub, Relay or pairing.
     // Keep this summary in sync with the candidate's source and docs when publishing.
     static let items = [
+        "新增帮助与支持、隐私政策和许可说明入口；按实际用途补齐各组件隐私清单。",
+        "灵动岛切换设备后同步当前标记与所在页，紧凑态跟随当前设备；支持多设备动态布局、运营商标签和号码尾号隐私模式。",
+        "通话中可收起通话页查看与回复短信，再返回同一通电话；补齐系统接听和系统发起通话的 AirSIM 本地记录。",
+        "最近通话回拨优先使用原记录的设备和 SIM；来源或卡槽不可用时提示，不静默换成拨号盘所选卡。",
+        "完善局域网与 Tailscale 已保存地址的自动恢复，以及蓝牙断线返回后的认证重连；需同步更新安卓端。",
+        "勿扰或专注模式正常过滤来电时，不再显示通用启动失败提示；iPhone 接听后通知 Watch 停止响铃。",
+        "修正未知卡槽显示成 SIM 0 或问号的问题，保留号码与信号；尚未取得真实卡槽时显示 SIM 未知。",
+        "新增默认关闭的远程通话音频隔离实验选项，并完善云端接听进度和失败原因反馈。",
+        "短信列表增加日期与时间；点通知进入会话后同步已读状态，返回列表和小组件不再保留该条未读标记。",
+        "短信会话采用连续的页面过渡、随手势返回和上下渐进模糊；优化输入栏与底部标签切换，减少跳动。",
+        "发送结果待确认时使用中文说明并保留编辑内容，不自动重复发送；发送成功后显示发信记录。",
+        "灵动岛可分别开关手机号与信号；紧凑双卡使用上方信号柱和下方圆点，不显示卡号数字。",
+        "完善锁屏云端接听、返回 App 的通话接管及音频启动；恢复连接与设备中的 Relay 地址配置入口。",
+        "云端模块信号按设备和实际采样时间展示，需要配套更新 Relay 与模块 Agent；过期或未知信号不冒充零格。",
         "新增已保存端点管理，可单独删除失效地址；同一设备、同一主机和传输类型的新端口验证成功后替换旧端口。",
         "号码不再因信号未知或过期而消失，按 SIM 显示已有号码和各卡信号；修复双卡信号采样混用。",
         "移除配对设备和小组件设备目录的数量限制；灵动岛仍按页展示。",
@@ -21,7 +36,7 @@ enum AppReleaseNotes {
         "恢复熟悉的拨号、最近通话、短信头像与通话界面；保留通话、短信和连接修复。",
         "修复 iPhone 与 Watch 已确认的 PushKit 来电上报崩溃路径；仍需真实锁屏来电回归。",
         "完善 Root 短信逐段系统回执与安全回退；修复云端 SIM 标识兼容和呼出接通状态处理。",
-        "灵动岛与桌面小组件展示各张 SIM 的信号；需要新版安卓上报，无可靠采样时显示未知。",
+        "灵动岛与桌面小组件展示各张 SIM 的有效信号；需要兼容安卓上报，无可靠采样时隐藏信号。",
         "蓝牙来电会等待已配对设备恢复认证，再沿蓝牙链路接听；固定蓝牙模式不改用云端接听。",
         "优化蓝牙运营商接通前语音的合包与传输节奏；保留只接收音频、不提前计时和不开启麦克风。",
         "修复部分安卓短信 SIM 映射与发送回执，发送结果不确定时不重复发送；确认成功后保留 iPhone 发信记录。",
@@ -40,15 +55,24 @@ enum AppReleaseNotes {
         "最近通话与短信的底部标签、小组件标题显示未接／未读数量，对应记录也有醒目标记。",
         "呼出结束时按通话身份停止等待音与计时；网络波动不会自动重复拨号。"
     ]
-    static let limitations = "云端缓冲只调整接收播放，旧 Agent 仅 iPhone 侧生效；U30Air 缓冲适配不包含在本次 App 更新中。短信加密需兼容两端与 Relay 协商，已有配对请检查加密状态。U30Air 需运行兼容设备端。运营商早期媒体依赖兼容 Agent、手机音频能力和运营商实际下行，不保证每次拒接或挂断都有公告。TLS 公网功能为试验性，需要可入站的自建网关、有效证书及独立音频转发；不自动穿透 NAT，也不新增后台推送。小组件刷新由系统调度，模式切换不代表已连接。GitHub 发布不代表 TestFlight 已可更新。"
+    static let limitations = "Redmi、MU300 等设备若未提供真实卡槽，仍可能显示 SIM 未知；本次显示修正不等于设备端映射已修复。音频隔离为默认关闭的实验选项。云端缓冲只调整接收播放，旧 Agent 仅 iPhone 侧生效；U30Air 缓冲适配不包含在本次 App 更新中。短信加密需兼容两端与 Relay 协商，已有配对请检查加密状态。U30Air 需运行兼容设备端。运营商早期媒体依赖兼容 Agent、手机音频能力和运营商实际下行，不保证每次拒接或挂断都有公告。TLS 公网功能为试验性，需要可入站的自建网关、有效证书及独立音频转发；不自动穿透 NAT，也不新增后台推送。小组件刷新由系统调度，模式切换不代表已连接。GitHub 发布不代表 TestFlight 已可更新。"
 }
 
 enum AppUpdateChannel {
+    // Explicit distribution configuration, permanent for the shipped binary.
+    // Not based on reviewer identity, remote flags or the time of review.
+    static var isAppStoreDistribution: Bool {
+        isAppStoreDistribution(channel: Bundle.main.object(forInfoDictionaryKey: "AirSIMDistributionChannel") as? String)
+    }
+    static func isAppStoreDistribution(channel: String?) -> Bool { channel == "appstore" }
     static var isTestFlight: Bool {
         Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
             && Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision") == nil
     }
-    static var title: String { isTestFlight ? "TestFlight" : "自签／侧载或其他安装渠道" }
+    static var title: String {
+        if isTestFlight { return "TestFlight" }
+        return isAppStoreDistribution ? "App Store" : "自签／侧载或其他安装渠道"
+    }
 }
 
 struct AppUpdateSheet: View {
@@ -65,8 +89,20 @@ struct AppUpdateSheet: View {
                 onConfirm: {
                     updates.acknowledgeNotes()
                     dismiss()
-                }
+                }, androidUpdates: updates
             )
+        case .android(let release):
+            NavigationStack {
+                AndroidStandaloneDownloadView(updates: updates, announcement: release)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("知道了") {
+                                updates.acknowledgeAndroidRelease(release)
+                                dismiss()
+                            }
+                        }
+                    }
+            }
         case .result(let result):
             NavigationStack {
                 List {
@@ -116,6 +152,60 @@ private struct NewFeaturePage: Identifiable {
 private enum NewFeatureCatalog {
     static let pages: [NewFeaturePage] = [
         NewFeaturePage(
+            id: 22, kicker: "回拨与 SIM",
+            title: "记录不完整，\n也能顺畅回拨",
+            body: "历史设备与 SIM 仍有效时沿用原线路；记录缺失或无法匹配时，使用拨号页当前选择拨出。云端自检与拨号页同步最新卡槽，避免旧标识造成误报。",
+            symbol: "phone.arrow.up.right", accent: .cyan, demo: .simPrivacy
+        ),
+        NewFeaturePage(
+            id: 23, kicker: "来电与云端状态",
+            title: "挂断及时同步，\n接通不再等音频",
+            body: "改进 iPhone 挂断后的 Watch 停铃与通话记录。配套安卓端把运营商接通状态与音频初始化分开，修复部分云端通话已接通仍显示等待的问题。",
+            symbol: "phone.connection.fill", accent: .green, demo: .connectionModes
+        ),
+        NewFeaturePage(
+            id: 24, kicker: "安卓配套与快捷指令",
+            title: "下载配套安卓，\n快捷控制灵动岛",
+            body: "开屏和设置可获取最新 Standalone 下载地址与更新提醒。快捷指令可开启或关闭灵动岛。安卓新增本机通话短信页面，改善重复短信及内容读取。",
+            symbol: "apps.iphone", accent: .blue, demo: .smsReading
+        ),
+        NewFeaturePage(
+            id: 19, kicker: "设备切换与 SIM 展示",
+            title: "选中哪台手机，\n灵动岛就跟随哪台",
+            body: "同步当前设备与所在页，紧凑态跟随所选手机。支持运营商标签与号码尾号隐私模式；未知卡槽不再显示 SIM 0 或问号，也不会被猜成 SIM 1。",
+            symbol: "simcard", accent: .cyan, demo: .simPrivacy
+        ),
+        NewFeaturePage(
+            id: 20, kicker: "通话与短信",
+            title: "通话不挂断，\n短信也能处理",
+            body: "收起通话页即可查看和回复短信，再返回同一通电话。补齐系统通话的本地记录；从最近通话回拨时优先沿用原设备和 SIM。",
+            symbol: "message", accent: .green, demo: .smsReading
+        ),
+        NewFeaturePage(
+            id: 21, kicker: "连接恢复与来电",
+            title: "离开局域网，\n继续寻找可用路线",
+            body: "恢复时核对已保存的局域网和 Tailscale 地址，改善蓝牙返回后的重连。勿扰过滤不再误报通用错误；iPhone 接听后通知 Watch 停止响铃。",
+            symbol: "network", accent: .blue, demo: .connectionModes
+        ),
+        NewFeaturePage(
+            id: 16, kicker: "短信阅读与交互",
+            title: "何时收到，\n是否已读，一眼清楚",
+            body: "列表同时显示日期和时间。点通知进入会话后同步已读；滑动返回与输入栏过渡更连贯，顶部和底部以渐进模糊衔接。",
+            symbol: "message", accent: .green, demo: .smsReading
+        ),
+        NewFeaturePage(
+            id: 17, kicker: "灵动岛双卡与隐私",
+            title: "两张卡的信号，\n更紧凑地看",
+            body: "紧凑态上方为 SIM 1 信号柱，下方为 SIM 2 圆点，不显示数字角标。手机号与信号可分别开关；未知信号不冒充零格；最近有效读数过期后变淡，号码按独立开关显示。",
+            symbol: "cellularbars", accent: .cyan, demo: .simPrivacy
+        ),
+        NewFeaturePage(
+            id: 18, kicker: "云端接听与设置",
+            title: "锁屏接听，\n返回仍是同一通电话",
+            body: "优化系统接听后的通话状态与音频接管。Relay 地址入口恢复到连接与设备；模块云端信号还需配套更新 Relay 和 Agent。",
+            symbol: "phone.connection", accent: .blue, demo: .connectionModes
+        ),
+        NewFeaturePage(
             id: 14, kicker: "端点管理",
             title: "清理旧地址，\n保留设备配对",
             body: "在地址与配对信息中删除失效端点。相同主机的新端口验证成功后替换旧端口，不清除短信、通话记录或配对密钥。通话中暂不可删除。",
@@ -130,7 +220,7 @@ private enum NewFeatureCatalog {
         NewFeaturePage(
             id: 12, kicker: "多卡信号与稳定性",
             title: "分卡查看信号，\n确认短信发送结果",
-            body: "灵动岛和小组件显示各张 SIM 的信号，旧端或过期采样显示未知。完善系统短信回执，并修复已确认的 iPhone 与 Watch 来电上报崩溃路径。需配套更新。",
+            body: "灵动岛和小组件显示各张 SIM 的有效信号，未知采样不冒充零格，过期读数以淡色提示。完善系统短信回执，并修复已确认的 iPhone 与 Watch 来电上报崩溃路径。需配套更新。",
             symbol: "antenna.radiowaves.left.and.right", accent: .green, demo: .simSignals
         ),
         NewFeaturePage(
@@ -205,6 +295,8 @@ private enum NewFeatureCatalog {
 struct NewFeatureOnboardingView: View {
     let version: String
     let onConfirm: () -> Void
+    var androidUpdates: AppUpdateController? = nil
+    @State private var showingAndroidDownload = false
     @State private var page = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -266,6 +358,14 @@ struct NewFeatureOnboardingView: View {
                             .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 0.8), value: page)
                     }
                 }
+                if androidUpdates != nil {
+                    Button { showingAndroidDownload = true } label: {
+                        Label("下载安卓端 · Standalone", systemImage: "arrow.down.circle")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    }.accessibilityIdentifier("onboarding.androidDownload")
+                } else {
+                    Link("下载安卓端 · Standalone", destination: AndroidStandaloneReleasePolicy.latestPage)
+                }
                 Text("左右滑动 · 查看全部新功能")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.white.opacity(0.55))
@@ -274,6 +374,16 @@ struct NewFeatureOnboardingView: View {
             .padding(.top, 4)
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingAndroidDownload) {
+            if let androidUpdates {
+                NavigationStack {
+                    AndroidStandaloneDownloadView(updates: androidUpdates)
+                        .toolbar { ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showingAndroidDownload = false }
+                        } }
+                }
+            }
+        }
         .interactiveDismissDisabled()
     }
 }
@@ -328,7 +438,7 @@ private struct NewFeaturePageView: View {
 
 
 private enum NewFeatureDemo: String {
-    case u30Air, widgetSummary, publicTLS, unreadBadges, connectionModes, settingsOverview, audioBuffer, carrierAudio, secureNotifications, bluetoothRecovery, smsReceipt, simSignals, endpointManagement
+    case u30Air, widgetSummary, publicTLS, unreadBadges, connectionModes, settingsOverview, audioBuffer, carrierAudio, secureNotifications, bluetoothRecovery, smsReceipt, simSignals, endpointManagement, smsReading, simPrivacy
 }
 
 private struct FeatureDemoView: View {
@@ -410,6 +520,8 @@ private enum FeatureDemoHTML {
     static func html(for demo: NewFeatureDemo, animated: Bool) -> String {
         let illustration: String
         switch demo {
+        case .smsReading: illustration = smsReading
+        case .simPrivacy: illustration = simPrivacy
         case .endpointManagement: illustration = endpointManagement
         case .simSignals: illustration = simSignals
         case .bluetoothRecovery: illustration = bluetoothRecovery
@@ -453,6 +565,28 @@ private enum FeatureDemoHTML {
         """
     }
 
+    private static let smsReading = """
+    <rect x="18" y="20" width="324" height="180" rx="26" fill="#152D29"/>
+    <text x="40" y="52" fill="#BDE6CD" font-size="14">短信 · 阅读状态示意</text>
+    <rect x="38" y="67" width="284" height="71" rx="18" fill="#254537"/>
+    <circle cx="64" cy="98" r="16" fill="#6A97AD"/>
+    <text x="91" y="93" fill="white" font-size="16">示例联系人</text>
+    <text x="91" y="117" fill="#BDE6CD" font-size="12">点通知进入会话</text>
+    <text x="300" y="92" text-anchor="end" fill="#D7E9DF" font-size="13">11月27日</text>
+    <text x="300" y="114" text-anchor="end" fill="#A4C1AF" font-size="12">10:21</text>
+    <g class="mode-a"><circle cx="95" cy="165" r="4" fill="#42D985"/><text x="110" y="170" fill="white" font-size="14">未读 → 打开会话</text></g>
+    <g class="mode-b"><path d="M88 163l6 6 12-14" stroke="#42D985" stroke-width="3" fill="none"/><text x="115" y="170" fill="#BDE6CD" font-size="14">已读 · 返回列表已同步</text></g>
+    """
+
+    private static let simPrivacy = """
+    <rect x="18" y="20" width="324" height="180" rx="26" fill="#142535"/>
+    <rect x="84" y="42" width="192" height="66" rx="33" fill="#02080C" stroke="#345970"/>
+    <path d="M105 65q15-13 30 0m-25 5q10-8 20 0m-15 5q5-3 10 0" stroke="#42D985" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <g fill="#42D985"><rect x="223" y="68" width="5" height="7" rx="2"/><rect x="231" y="63" width="5" height="12" rx="2"/><rect x="239" y="58" width="5" height="17" rx="2"/><rect x="247" y="53" width="5" height="22" rx="2"/><circle cx="225.5" cy="84" r="2.5"/><circle cx="233.5" cy="84" r="2.5"/><circle cx="241.5" cy="84" r="2.5"/></g><circle cx="249.5" cy="84" r="2.5" fill="#345044"/>
+    <text x="42" y="142" fill="white" font-size="14">显示手机号</text><rect x="271" y="126" width="43" height="23" rx="12" fill="#435363"/><circle cx="283" cy="137.5" r="9" fill="white"/>
+    <text x="42" y="177" fill="white" font-size="14">显示信号</text><rect x="271" y="161" width="43" height="23" rx="12" fill="#35C96F"/><circle cx="302" cy="172.5" r="9" fill="white"/>
+    """
+
     private static let endpointManagement = """
     <rect x="18" y="20" width="324" height="180" rx="26" fill="#172B33"/>
     <text x="40" y="50" fill="#C3E7F5" font-size="15">同一设备 · 地址与配对信息</text>
@@ -468,7 +602,7 @@ private enum FeatureDemoHTML {
     <text x="30" y="99" fill="white" font-size="13">SIM 1 · 10086</text><text x="30" y="155" fill="white" font-size="13">SIM 2 · 10010</text>
     <g fill="#42D985"><rect x="160" y="88" width="17" height="8" rx="3"/><rect x="184" y="80" width="17" height="16" rx="3"/><rect x="208" y="72" width="17" height="24" rx="3"/><rect x="232" y="64" width="17" height="32" rx="3"/></g>
     <g fill="#6ECBF7"><rect x="160" y="144" width="17" height="8" rx="3"/><rect x="184" y="136" width="17" height="16" rx="3"/></g><g fill="#455962"><rect x="208" y="128" width="17" height="24" rx="3"/><rect x="232" y="120" width="17" height="32" rx="3"/></g>
-    <text class="reveal" x="180" y="184" text-anchor="middle" fill="#C3E7F5" font-size="12">信号过期显示未知 · 已有号码继续保留</text>
+    <text class="reveal" x="180" y="184" text-anchor="middle" fill="#C3E7F5" font-size="12">隐藏过期信号 · 已有号码继续保留</text>
     """
 
     private static let bluetoothRecovery = """
@@ -604,4 +738,56 @@ private enum FeatureDemoHTML {
     <text x="271" y="173" text-anchor="middle" fill="white" font-size="12" font-weight="700">3</text></g>
     <text x="180" y="216" text-anchor="middle" fill="#B5C5D8" font-size="10">示意数据 · 数字角标与记录标记</text>
     """
+}
+
+
+struct AndroidStandaloneDownloadView: View {
+    @ObservedObject var updates: AppUpdateController
+    var announcement: AndroidStandaloneRelease? = nil
+    @State private var copied = false
+    private var release: AndroidStandaloneRelease? { announcement ?? updates.latestAndroidRelease }
+    private var downloadURL: URL { release?.download ?? AndroidStandaloneReleasePolicy.latestPage }
+
+    var body: some View {
+        List {
+            Section {
+                Label("AirSIM Android Standalone", systemImage: "iphone.and.arrow.right.inward")
+                    .font(.headline)
+                Text("在安卓手机上安装独立版，再返回 AirSIM 完成配对。")
+                if let release { LabeledContent("正式发布版本", value: release.version) }
+                Text(updates.androidStatus).font(.footnote).foregroundStyle(.secondary)
+            } header: { Text(announcement == nil ? "安卓端下载" : "安卓新版已发布") }
+            Section {
+                Link(destination: downloadURL) {
+                    Label(release == nil ? "打开 GitHub 最新发布页" : "下载 Standalone APK", systemImage: "arrow.down.circle")
+                }
+                Button {
+                    UIPasteboard.general.url = downloadURL
+                    copied = true
+                } label: {
+                    Label(copied ? "已复制下载地址" : "复制下载地址", systemImage: "doc.on.doc")
+                }
+                ShareLink(item: downloadURL) { Label("分享给安卓手机", systemImage: "square.and.arrow.up") }
+                if let release { Link("查看此版本发布说明", destination: release.page) }
+                Text("APK 需要在安卓手机上打开安装。请先对照安卓端的当前版本，测试版可能高于公开版本。发布页中请选择文件名含 Standalone 的 APK。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("提醒安卓端新版本", isOn: Binding(get: { updates.androidRemindersEnabled },
+                    set: { updates.setAndroidReminders($0) }))
+                Button(updates.androidChecking ? "正在检查安卓更新…" : "检查安卓更新") {
+                    Task { await updates.checkAndroid(manual: true) }
+                }.disabled(updates.androidChecking)
+                if announcement == nil, let pending = updates.pendingAndroidRelease {
+                    Button("此版本已知晓") { updates.acknowledgeAndroidRelease(pending) }
+                }
+            } footer: {
+                Text("打开或回到 AirSIM 时检查 GitHub 正式 Release，自动检查最多每天一次，同一版本只提醒一次。此提示不代表已核实每台安卓手机的安装版本；不会自动安装。")
+            }
+        }
+        .navigationTitle("安卓下载与更新")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await updates.checkAndroid(manual: false) }
+        .onChange(of: downloadURL) { _ in copied = false }
+    }
 }
