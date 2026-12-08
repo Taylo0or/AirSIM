@@ -136,13 +136,12 @@ final class WatchCallCoordinator: NSObject, WCSessionDelegate {
     func publish(
         callID: String, callUUID: UUID?, aliases: [String] = [], phase: WatchCallPhase,
         number: String?, callerName: String?, transport: String? = nil,
-        updatedAt: Date = Date(), answeredOnPhone: Bool = false
+        updatedAt: Date = Date()
     ) {
         start()
         publish(WatchCallPayload(
             callID: callID, callUUID: callUUID, aliases: aliases, phase: phase,
-            number: number, callerName: callerName, transport: transport, updatedAt: updatedAt,
-            answeredOnPhone: answeredOnPhone
+            number: number, callerName: callerName, transport: transport, updatedAt: updatedAt
         ))
     }
 
