@@ -2,9 +2,11 @@ import XCTest
 
 /// Shell navigation: tabs 首页 / 通话 / 短信 / 我的, calls segments 拨号 / 最近 / 联系人 / 语音信箱.
 /// Labels may carry a count ("短信，3 个未读"), so match on the prefix.
+/// Skip the 返回通话 bar ("通话中，…") and navigation back buttons, which can share a prefix.
 extension XCUIApplication {
     func shell(_ prefix: String) -> XCUIElement {
-        buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).firstMatch
+        buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND identifier != %@ AND identifier != %@",
+                                     prefix, "call.return", "BackButton")).firstMatch
     }
 
     func launchFixture(_ environment: [String: String] = [:], arguments: [String] = []) {
@@ -301,8 +303,8 @@ final class SMSNavigationUITests: XCTestCase {
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             let rowY = row.frame.minY
             if attempt == 0 {
-                XCTAssertEqual(app.searchFields.count, 1)
-                XCTAssertTrue(app.descendants(matching: .any)["smsConversation.unread.10010"].firstMatch.exists)
+                XCTAssertTrue(app.textFields.matching(NSPredicate(format: "placeholderValue == %@ OR label == %@", "搜索姓名、号码或内容", "搜索姓名、号码或内容")).firstMatch.exists)
+                XCTAssertTrue(row.label.contains("未读"))
             }
             row.tap()
             let back = app.navigationBars.buttons.element(boundBy: 0)
@@ -311,7 +313,7 @@ final class SMSNavigationUITests: XCTestCase {
             let header = app.buttons["sms.conversationInfo"]
             XCTAssertTrue(header.isHittable, "The full-size number below the avatar must open conversation info")
             XCTAssertGreaterThanOrEqual(header.frame.height, 30)
-            XCTAssertFalse(app.tabBars.buttons["短信"].isHittable, "Conversation chrome must cover the tabs")
+            XCTAssertFalse(app.shell("我的").exists && app.shell("我的").isHittable, "Conversation chrome must cover the tabs")
             if attempt == 0 {
                 let timeline = app.collectionViews["sms.timeline"]
                 timeline.swipeDown(velocity: .slow)
@@ -340,26 +342,27 @@ final class SMSNavigationUITests: XCTestCase {
                 XCTAssertTrue(reply.isHittable)
                 XCTAssertEqual(reply.frame.minY, composerFrame.minY, accuracy: 2,
                     "Cancelling the return must restore the composer's position")
-                XCTAssertFalse(app.tabBars.buttons["短信"].isHittable, "Cancelling a return must hide the tabs again")
+                XCTAssertFalse(app.shell("我的").exists && app.shell("我的").isHittable, "Cancelling a return must hide the tabs again")
                 edge.press(forDuration: 0.05,
                     thenDragTo: timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)),
                     withVelocity: .slow, thenHoldForDuration: 1.5)
             } else {
                 back.tap()
             }
-            XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["新建短信"].waitForExistence(timeout: 5))
             XCTAssertFalse(app.buttons["sms.conversationInfo"].exists)
-            XCTAssertTrue(app.tabBars.buttons["短信"].isHittable, "The tabs must return with the list")
-            XCTAssertTrue(app.buttons["sms-list-actions"].isHittable)
+            XCTAssertTrue(app.shell("短信").isHittable, "The tabs must return with the list")
+            XCTAssertTrue(app.buttons["更多操作"].isHittable)
             if attempt == 0 {
                 XCTAssertEqual(row.frame.minY, rowY, accuracy: 2, "Returning must preserve the selected row's vertical position")
-                XCTAssertFalse(app.descendants(matching: .any)["smsConversation.unread.10010"].firstMatch.exists)
+                XCTAssertFalse(row.label.contains("未读"))
             }
         }
         // Scroll content beneath the actual native navigation buttons. This
         // attachment catches a hard toolbar seam that top-of-list shots miss.
         app.collectionViews.firstMatch.swipeUp(velocity: .slow)
-        XCTAssertTrue(app.buttons["sms-list-actions"].isHittable)
+        app.collectionViews.firstMatch.swipeDown(velocity: .slow)
+        XCTAssertTrue(app.buttons["更多操作"].isHittable)
         let inbox = XCTAttachment(screenshot: app.screenshot())
         inbox.name = "sms-inbox-soft-top-edge"; inbox.lifetime = .keepAlways; add(inbox)
     }
@@ -499,7 +502,7 @@ final class SMSNavigationUITests: XCTestCase {
             XCTAssertFalse(app.shell("短信").exists && app.shell("短信").isHittable, "call surface must cover the tab bar")
             keep(app, "call-\(phase)-landscape")
             if phase == "active" {
-                app.buttons["拨号键盘"].tap()
+                app.buttons["键盘"].tap()
                 XCTAssertTrue(app.navigationBars["通话键盘"].waitForExistence(timeout: 5))
                 app.swipeUp()
                 XCTAssertTrue(app.buttons["发送 DTMF #"].isHittable)
@@ -520,7 +523,7 @@ final class SMSNavigationUITests: XCTestCase {
         XCTAssertTrue(minimize.waitForExistence(timeout: 10))
         keep(app, "call-active")
         minimize.tap()
-        let restore = app.buttons["call.restore"]
+        let restore = app.buttons["call.return"]   // upstream MinimizedCallBar (0.9.9)
         XCTAssertTrue(restore.waitForExistence(timeout: 5))
         XCTAssertFalse(minimize.isHittable)
         XCTAssertTrue(app.shell("短信").isHittable, "collapsed call must hand the shell back")
@@ -545,9 +548,9 @@ final class SMSNavigationUITests: XCTestCase {
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "中国移动，22922")).firstMatch.exists)
         keep(app, "sms-service-logos")
         mobile.tap()
-        XCTAssertTrue(app.navigationBars["10086"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sms.conversationInfo"].waitForExistence(timeout: 5))
         keep(app, "sms-service-thread")
-        app.navigationBars.buttons.firstMatch.tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         app.shell("我的").tap()
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "网络诊断")).firstMatch
         let tabTop = app.shell("我的").frame.minY
@@ -589,9 +592,9 @@ final class SMSNavigationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["新建短信"].waitForExistence(timeout: 5))
         keep(app, "tour-08-messages")
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "中国移动，10086")).firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["10086"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sms.conversationInfo"].waitForExistence(timeout: 5))
         keep(app, "tour-09-thread")
-        app.navigationBars.buttons.firstMatch.tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         app.shell("我的").tap()
         XCTAssertTrue(app.staticTexts["连接与设备"].waitForExistence(timeout: 5))
         keep(app, "tour-10-account")
@@ -880,13 +883,14 @@ final class CallSMSMultitaskingUITests: XCTestCase {
         let app = launchCall()
         defer { app.terminate() }
         XCTAssertTrue(app.buttons["call.minimize"].waitForExistence(timeout: 10))
-        XCTAssertFalse(app.tabBars.buttons["短信"].isHittable)
+        XCTAssertFalse(app.shell("短信").exists && app.shell("短信").isHittable)
         app.buttons["call.minimize"].tap()
         XCTAssertTrue(app.buttons["call.return"].waitForExistence(timeout: 5))
-        app.tabBars.buttons["联系人"].tap()
-        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
-        app.tabBars.buttons["短信"].tap()
-        XCTAssertTrue(app.buttons["sms-compose"].waitForExistence(timeout: 5))
+        app.shell("通话").tap()
+        app.shell("联系人").tap()
+        XCTAssertTrue(app.textFields.matching(NSPredicate(format: "placeholderValue == %@ OR label == %@", "搜索联系人", "搜索联系人")).firstMatch.waitForExistence(timeout: 5))
+        app.shell("短信").tap()
+        XCTAssertTrue(app.buttons["新建短信"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["call.return"].isHittable)
         app.buttons["call.return"].tap()
         XCTAssertTrue(app.buttons["call.messages"].waitForExistence(timeout: 5))

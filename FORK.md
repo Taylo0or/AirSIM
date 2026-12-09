@@ -1,6 +1,6 @@
 # Taylent fork
 
-基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM) `v0.9.8.25`，分支 `taylent`。
+基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM)：从 `v0.9.8.25` 分出，已合并到 `v0.9.9`（develop `441aa6f`）。分支 `taylent`。
 
 ## 改动
 
@@ -38,7 +38,7 @@
 3. 改了云端 / 局域网路由选择的，再在蜂窝网络（离开家里 Wi-Fi）下重复第 2 步。
 4. 发短信走 Root 的改动：用 `python3 -I ~/.config/airsim/tools/k40_sms_test.py <号码> <内容>` 经 Relay 让 K40 发一条到自己的 voip.ms 号码，看 K40 日志 `sms_privileged_resolved result=ok` 且 iPhone 收到。
 
-已知与本仓库无关的失败：`testBLEPushAdoptionPreservesPresentationAndUsesOnlyBLEBackend`、`testWatchDialOwnsSourceAndBlocksSecondPhoneDial`（上游基线）、`testOverlayControlAndPCMUseSystemRoutingNotWiFiOrWiredEthernet`（Mac 在 192.168.1.x 网段时）。
+已知与本仓库无关的失败：`testBLEPushAdoptionPreservesPresentationAndUsesOnlyBLEBackend`、`testWatchDialOwnsSourceAndBlocksSecondPhoneDial`、`testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne`（上游基线）、`testOverlayControlAndPCMUseSystemRoutingNotWiFiOrWiredEthernet`（Mac 在 192.168.1.x 网段时）。
 
 - 2026-11-24 合并上游 develop `0be80a0`（v0.9.8.27）。冲突处理：
   - 上游按其用户要求把 PhoneViews／RootView／SMSNavigationUITests 整份回退到 `991162c`（撤回 PR #47 界面，删掉收起通话和服务号图标）。核对后这三个文件在上游只有回退、没有功能改动，全部保留本仓库版本；上游删除的 `SMSServiceArtwork.swift` 与 `SMSServiceAssets.xcassets` 及其工程引用恢复。
@@ -51,6 +51,39 @@
   - 冲突只在 `AppModel` 接听处：保留本仓库"纯云端线路（voip.ms）不等局域网"的条件，同时采用 PR 的新等待参数。
   - 作者没有 Xcode。在本仓库补跑了全部单元测试，含 PR 新增的 8 项；Watch 脚本测试分别为 359、8、155 项断言；局域网优先脚本测试 13 项。
   - `testWatchDialOwnsSourceAndBlocksSecondPhoneDial` 合并前后都时过时不过，与 PR 无关。
+- 2026-12-08 合并上游 develop `441aa6f`（v0.9.8.28 → v0.9.8.29 → v0.9.9，iOS 0.9.9 (215)，Android 0.9.9 (150)）。
+  - 合并前先撤销了 PR #52（`5ad04ca`）。上游关掉了这个 PR，在 0.9.8.28 / 0.9.8.29 里自己实现了同样的功能，这里改用上游版本：
+    - iPhone 接听后 Watch 停止响铃（`answeredOnPhone`）。
+    - 自动模式没有已验证的本地线路时，直接走云端接听（`IncomingAnswerRouteResolver`）。
+    - 本仓库"纯云端线路（voip.ms）不等局域网"的条件，接在 `IncomingAnswerRouteResolver.localRoute` 前面。
+  - 收起通话改用上游的 `CallBrowsingState` / `MinimizedCallBar`（`call.return`），本仓库原来的收起条删除。返回条放在外壳上方，会把外壳往下推。
+  - `PhoneViews.swift` 整份采用上游版本，再补回本仓库的改动：
+    - 会话线路选择（`SMSAccountPicker` 带 `agentID`）。
+    - 选图发彩信，有图时可以只发图。
+    - 服务号头像。
+    - 走 `enqueueSMS` / `enqueueMMS` 的发送与重发。
+    - `MessageComposer` 改为非私有，外壳的新建短信要用它。
+    - 上游旧的标签页视图留在文件里，但不再使用。
+  - 短信会话：
+    - 采用上游新的标题栏（`sms.conversationInfo`）和发送保护窗口（`SMSSubmissionFeedback`，运营商忙或结果不确定时，短时间内不让重复发送）。
+    - 保护窗口接进本仓库的排队发送流程（`deliverPendingSMS`）：已进入云端队列、结果不明的保留发送令牌，留给补拉核对；运营商忙或不确定的标为"未确认"。
+    - 本仓库的彩信与语音留言播放保留。
+  - Android：
+    - 上游新增 Binder 事务 12、13（隔离租约、SIM 元数据），和本仓库的"熄屏恢复"撞号，本仓库的改为 101。
+    - 云端接听外呼改用上游网关的媒体准备（`executeCloudAnswer`），本仓库原来的短路删除，`android-standalone/test.sh` 的断言改为检查网关。
+  - 采纳：
+    - 上游的短信通知去重和迟到副本对账，以及多卡短信身份分离。
+    - Standalone 的本地电话与短信界面。
+    - Android 来电音频隔离（PR #55，默认关）。
+    - 云端接听进度（PR #54）。
+    - 来电身份恢复。
+    - Live Activity 设备分页。
+    - 分发渠道。本仓库设为 `AIRSIM_DISTRIBUTION_CHANNEL = sideload`，包名、团队、App Group 不变。
+  - Relay 只有一处改动：心跳信号值加了范围校验，并新增 `signal_observed_at_ms`。
+  - 界面测试：
+    - 上游新增的会话返回测试和通话中切换标签测试，改成用本仓库外壳的标签栏和搜索框。
+    - `shell()` 查找时跳过 `call.return` 和返回按钮，因为"通话中…"返回条和标题为"短信"的返回按钮会被当成标签。
+  - 新的上游基线失败：`testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne`。代码与测试都和上游一致：代码每页放 4 到 6 台，测试仍按每页 2 台写。
 
 ## 构建
 
