@@ -726,6 +726,12 @@ final class SMSNavigationUITests: XCTestCase {
 }
 
 final class SettingsJourneyUITests: XCTestCase {
+    /// A failed landscape test stops before its deferred reset; start every test upright.
+    @MainActor override func setUp() {
+        super.setUp()
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     /// Settings open from 我的 › 全部设置 as a sheet whose root is 设置.
     @MainActor private func launchSettings(arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
@@ -761,6 +767,15 @@ final class SettingsJourneyUITests: XCTestCase {
                 if !visible.isNull, viewport.contains(CGPoint(x: row.frame.midX, y: row.frame.midY)) {
                     row.tap()
                     return
+                }
+                // Partly visible at an edge: a long flick overshoots it (landscape + XXXL type),
+                // so nudge it into view slowly instead.
+                if !visible.isNull {
+                    let (from, to) = row.frame.midY > viewport.midY ? (0.6, 0.45) : (0.45, 0.6)
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: from))
+                        .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: to)),
+                               withVelocity: .slow, thenHoldForDuration: 0.2)
+                    continue
                 }
             }
             // Search downwards first, then back up: returning from a page can leave the list below the row.

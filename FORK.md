@@ -1,6 +1,6 @@
 # Taylent fork
 
-基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM)：从 `v0.9.8.25` 分出，已合并到 `v0.9.9`（develop `441aa6f`）。分支 `taylent`。
+基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM)：从 `v0.9.8.25` 分出，已合并到 `v0.9.10`（develop `b259ccb`）。分支 `taylent`。
 
 ## 改动
 
@@ -33,12 +33,12 @@
 
 本仓库同时跑两类线路：安卓 Agent（K40，局域网 / 蓝牙 / 云端）和纯云端线路（voip.ms）。上游只测单台安卓，凡是“只认当前绑定设备”或“局域网可用就跳过云端”的逻辑，都会让 voip.ms 线路静默失效（2026-11-21：合并 PR #46 后 voip.ms 的通话、短信不再进记录）。
 
-1. 自动测试：`sh android-standalone/test.sh`、`cd push-relay-worker && npm test`、iOS `AirSIMTests` 全量 + `AirSIMUITests`（已知 3 个老失败见下）。`CloudCatchUpPolicyTests` 锁定“每条线路都要能补拉”的规则。
+1. 自动测试：`sh android-standalone/test.sh`、`cd push-relay-worker && npm test`、iOS `AirSIMTests` 全量 + `AirSIMUITests`（已知失败见下）。`CloudCatchUpPolicyTests` 锁定“每条线路都要能补拉”的规则。
 2. 真机：iPhone 在家（与 K40 同一 Wi-Fi）时，分别对 **K40 线路** 和 **voip.ms 线路** 各打一通电话、收一条短信，然后跑 `sh ~/.config/airsim/tools/airsim_history_check.sh`，确认两条线路都有新记录。
 3. 改了云端 / 局域网路由选择的，再在蜂窝网络（离开家里 Wi-Fi）下重复第 2 步。
 4. 发短信走 Root 的改动：用 `python3 -I ~/.config/airsim/tools/k40_sms_test.py <号码> <内容>` 经 Relay 让 K40 发一条到自己的 voip.ms 号码，看 K40 日志 `sms_privileged_resolved result=ok` 且 iPhone 收到。
 
-已知与本仓库无关的失败：`testBLEPushAdoptionPreservesPresentationAndUsesOnlyBLEBackend`、`testWatchDialOwnsSourceAndBlocksSecondPhoneDial`、`testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne`（上游基线）、`testOverlayControlAndPCMUseSystemRoutingNotWiFiOrWiredEthernet`（Mac 在 192.168.1.x 网段时）。
+已知与本仓库无关的失败：`testBLEPushAdoptionPreservesPresentationAndUsesOnlyBLEBackend`、`testWatchDialOwnsSourceAndBlocksSecondPhoneDial`、`testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne`（上游基线）、`testOverlayControlAndPCMUseSystemRoutingNotWiFiOrWiredEthernet`、`testFreshSameAgentAddressOutranksUnverifiedPairingTimeManualRoute`（Mac 在 192.168.1.x 网段时）。
 
 - 2026-11-24 合并上游 develop `0be80a0`（v0.9.8.27）。冲突处理：
   - 上游按其用户要求把 PhoneViews／RootView／SMSNavigationUITests 整份回退到 `991162c`（撤回 PR #47 界面，删掉收起通话和服务号图标）。核对后这三个文件在上游只有回退、没有功能改动，全部保留本仓库版本；上游删除的 `SMSServiceArtwork.swift` 与 `SMSServiceAssets.xcassets` 及其工程引用恢复。
@@ -84,6 +84,30 @@
     - 上游新增的会话返回测试和通话中切换标签测试，改成用本仓库外壳的标签栏和搜索框。
     - `shell()` 查找时跳过 `call.return` 和返回按钮，因为"通话中…"返回条和标题为"短信"的返回按钮会被当成标签。
   - 新的上游基线失败：`testLiveActivityCarriesAllAgentRowsAndMarksSelectedOne`。代码与测试都和上游一致：代码每页放 4 到 6 台，测试仍按每页 2 台写。
+- 2026-12-13 合并上游 develop `b259ccb`（v0.9.10，iOS 217，Android 156）。只有 6 个冲突。
+  - Android `CallScreenActivity` 被上游整份重写成新的本机通话界面，采用上游版本，再补回本仓库的一行：`setTurnScreenOn(BridgeNotification.wakesForCalls(…))`，远端静默模式来电不亮屏。
+  - Binder 事务号：上游新增 14（免提许可），本仓库的熄屏恢复仍是 101，两者都保留。
+  - iOS 前台通知：采用上游的 `claimRemotePresentation`，只认真正的推送触发，并和本地通知去重；再补回网络诊断的短信推送计时。
+  - 挂断清理 `clearLockedTransport`：本仓库"云端通话挂断后补拉对应线路的通话记录"（voip.ms 不在绑定的安卓上），加上上游的 VoWLAN 重连状态清理，两者都保留。
+  - 工程文件：13 处冲突上游都只改了版本号。保留本仓库的包名和团队，版本号改为 217 / 0.9.10。上游新增的 `test-xcode-project-integrity.sh` 检查通过。
+  - 采纳：
+    - Android 本机拨号与默认短信 App。必须由用户在系统里选中才接管，不会自动改变 K40 现在的 Root 收发方式。
+    - 通话中 VoWLAN 重连（PR #61）。
+    - Shizuku PCM 采集按 shell UID 归属。
+    - 配对和延迟推送不再丢失云端短信密钥。
+    - 诊断改为以文件分享。
+  - Relay：
+    - 来电时 iPhone 只保留一个响铃入口：VoIP 推送送达后，不再补发普通提醒。
+    - 短信推送加 `mutable-content`，交给通知扩展处理。
+  - 测试环境：
+    - 上游的 `test-native-messaging.sh` 写 javac 参数文件时没给路径加引号，所以工作目录路径里不能有空格（可以借道 `/tmp` 下的软链接）。
+    - `~/.zshrc` 把 `JAVA_HOME` 设成了 Java 8，跑安卓测试前要临时指向 `/opt/homebrew/opt/openjdk`。
+    - 跑测试前先确认模拟器已启动，再卸载 App（`xcrun simctl bootstatus <id> -b`）。模拟器关着时卸载会失败，上次的数据会留下来污染测试。
+  - 界面测试隔离（本仓库的问题，这次才暴露出来）：
+    - 夹具启动时清掉"已听语音留言"记录，否则之前任何一次"全部标为已读"都会让 `testMarkAllReadAndSwipeToDelete` 失败。
+    - 设置测试类每项开始前转回竖屏。横屏测试失败时会直接中止，`defer` 里的复位不执行，后面的测试就会跟着在横屏下跑。
+    - 设置页查找辅助函数 `open()`：目标行只露出一部分时，用短距离慢速拖动把它拉进视野。原来的大幅滑动在横屏加超大字号下会直接滑过这一行。
+  - 新的环境相关失败：`testFreshSameAgentAddressOutranksUnverifiedPairingTimeManualRoute`（上游 PR #61）。测试里的旧地址是 192.168.1.10，Mac 在 192.168.1.x 网段时会把它当成同网段地址优先选用，和 `testOverlayControl…` 是同一类问题。
 
 ## 构建
 

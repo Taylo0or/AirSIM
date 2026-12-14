@@ -18,6 +18,7 @@ final class PrivilegedBridgeProtocol {
     static final int TRANSACTION_SEND_SMS_CONFIRMED = 11;
     static final int TRANSACTION_RENEW_ISOLATION_LEASE = 12;
     static final int TRANSACTION_RESOLVE_SIM_METADATA = 13;
+    static final int TRANSACTION_HANDSFREE_PERMIT = 14;
     // Fork (screen-off port): kept clear of upstream's sequential codes, which reused 12.
     static final int TRANSACTION_RESTORE_REMOTE_SCREEN_OFF = 101;
     static final int STREAM_VOICE_CALL = 0;

@@ -30,7 +30,10 @@ struct SMSNavigationFixture {
             arguments[CloudSignalingPreference.key] = false
             // Since v0.9.8.27 saved paired devices stay listed while offline. Each UI fixture
             // starts with none, so a device another fixture launch saved cannot leak in.
-            for key in ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1"] {
+            // Heard voicemails persist the same way; without the reset the fixture voicemail
+            // stays "heard" after any earlier 全部标为已读 on this simulator.
+            for key in ["airsim.paired-android-devices.v1", "airsim.forgotten-android-devices.v1",
+                        "airsim.warm.heard-voicemails"] {
                 UserDefaults.standard.removeObject(forKey: key)
             }
         }
