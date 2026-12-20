@@ -37,6 +37,19 @@ final class SMSNavigationUITests: XCTestCase {
         app.shell("最近").tap()
     }
 
+    /// 通话 › 通话录音 opens upstream's recording library (0.9.12) from the shell.
+    @MainActor func testCallRecordingsOpenFromRecents() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchFixture(["AIRSIM_UI_RECENTS": "1"])
+        defer { app.terminate() }
+        openRecents(app)
+        let recordings = app.buttons["recents.recordings"]
+        XCTAssertTrue(recordings.waitForExistence(timeout: 5))
+        recordings.tap()
+        XCTAssertTrue(app.navigationBars["通话录音"].waitForExistence(timeout: 5))
+    }
+
     @MainActor func testRecentDetailAndPreferencesReturn() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

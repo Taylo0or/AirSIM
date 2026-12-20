@@ -1,6 +1,6 @@
 # Taylent fork
 
-基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM)：从 `v0.9.8.25` 分出，已合并到 `v0.9.10`（develop `b259ccb`）。分支 `taylent`。
+基于上游 [kai-wu-cortex/AirSIM](https://github.com/kai-wu-cortex/AirSIM)：从 `v0.9.8.25` 分出，已合并到 `v0.9.12`（develop `fa53a1d`）。分支 `taylent`。
 
 ## 改动
 
@@ -108,6 +108,26 @@
     - 设置测试类每项开始前转回竖屏。横屏测试失败时会直接中止，`defer` 里的复位不执行，后面的测试就会跟着在横屏下跑。
     - 设置页查找辅助函数 `open()`：目标行只露出一部分时，用短距离慢速拖动把它拉进视野。原来的大幅滑动在横屏加超大字号下会直接滑过这一行。
   - 新的环境相关失败：`testFreshSameAgentAddressOutranksUnverifiedPairingTimeManualRoute`（上游 PR #61）。测试里的旧地址是 192.168.1.10，Mac 在 192.168.1.x 网段时会把它当成同网段地址优先选用，和 `testOverlayControl…` 是同一类问题。
+- 2026-12-20 合并上游 develop `fa53a1d`（v0.9.11 + v0.9.12，iOS 220，Android 160）。8 个冲突。
+  - Relay `receiveSMS`：
+    - 上游把短信去重改成 `claimSMSDelivery`：先占用、成功后标为已发；并发重复返回 503，让安卓重试。
+    - 超过提醒窗口的积压短信只发静默推送。
+    - 本仓库保留彩信和语音留言附件、voip.ms 线路名（`simLineLabel`）和 `logSMS` 日志。后者在新流程里补了 `duplicate` 和 `pushed` / `pushed_background` 三个阶段。
+  - `SMSMessage`：上游新增 `receivedAtMS`，本仓库的发送状态、发送令牌和附件都保留。上游去掉短信尾部 NUL 填充的 `withoutSMSPadding` 补上了 `attachments`，免得丢掉附件。
+  - 前台短信通知：采用上游的运营商副本判断（`carrier:`），以及对已撤回横幅的 `.passive` 处理；网络诊断计时保留。
+  - 设备列表副标题：本仓库的"原名 · "前缀，加上上游的"已配对 / 离线"。
+  - `StandaloneSMSStore`：本仓库的 `hasBroadcastCopy` / `syncMessages`（`sms_sync` 用）和上游的 `bindLegacyCloudRecipient` 都保留。
+  - 工程文件：13 处冲突上游都只改了版本号，改为 220 / 0.9.12。
+  - 通话录音（上游 0.9.12）：上游从自己的"最近通话"页打开录音库，本仓库外壳不用那一页。所以在 通话 页标题右侧加了波形按钮（`recents.recordings`），打开上游的 `CallRecordingLibraryView`。上游的界面测试 `testCallRecordingsOpenFromRecents` 改成走外壳。
+  - 采纳：
+    - 配对回执后立即保存设备。
+    - 安卓同时监听 Wi-Fi 和热点地址。
+    - 短信通知预览和系统短信去重，并用真实发件号码。
+    - 联网恢复或重启后补收短信。
+    - 云端双向语音恢复，上行无声诊断（N7 / N8）。
+    - Relay 分方向的媒体统计。
+    - 局域网检测可以重复启动。
+  - 本机环境：Xcode 12-15 自动更新到 27.3 后，模拟器组件没跟着更新（报 CoreSimulator is out of date），要先跑一次 `xcodebuild -runFirstLaunch`。
 
 ## 构建
 

@@ -900,6 +900,8 @@ struct WarmHomeView: View {
 // MARK: - Calls (P02–P06, P16–P18, P21–P23)
 
 struct WarmCallsView: View {
+    /// Navigation path entry for the recording library; every other entry is a contact ID.
+    static let recordingsRoute = "airsim.call-recordings"
     @EnvironmentObject private var model: AppModel
     @Binding var segment: PhoneTab
     @Binding var path: [String]
@@ -937,6 +939,9 @@ struct WarmCallsView: View {
                         Image(systemName: "ellipsis").font(.system(size: 20)).foregroundStyle(Warm.accent).frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("更多操作")
+                    // Upstream 0.9.12 call recordings: its own Recents opens the library; the shell does it here.
+                    WarmIconButton(systemName: "waveform", label: "通话录音") { path.append(Self.recordingsRoute) }
+                        .accessibilityIdentifier("recents.recordings")
                 }
                 WarmSegmentedControl(selection: $segment, items: [
                     .init(tab: .dial, title: "拨号"),
@@ -960,13 +965,17 @@ struct WarmCallsView: View {
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
             .modifier(WarmTabBarSpace(height: tabBarHeight))
-            .navigationDestination(for: String.self) { contactID in
-                WarmContactDetail(contactID: contactID, actions: actions) { number in
-                    path = []
-                    model.numberInput = number
-                    segment = .dial
+            .navigationDestination(for: String.self) { route in
+                if route == Self.recordingsRoute {
+                    CallRecordingLibraryView().toolbar(.hidden, for: .tabBar)
+                } else {
+                    WarmContactDetail(contactID: route, actions: actions) { number in
+                        path = []
+                        model.numberInput = number
+                        segment = .dial
+                    }
+                    .toolbar(.hidden, for: .tabBar)
                 }
-                .toolbar(.hidden, for: .tabBar)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: SMSAudioPlayback.didChange)) { _ in tick &+= 1 }
